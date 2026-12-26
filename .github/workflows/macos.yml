@@ -137,7 +137,7 @@ jobs:
             mkdir -p "$host_bin"
             if ! command -v dtc >/dev/null 2>&1; then
               curl -fsSL https://github.com/dgibson/dtc/archive/refs/tags/v1.7.2.tar.gz | tar -xz -C "$RUNNER_TEMP"
-              make -C "$RUNNER_TEMP/dtc-1.7.2" -j"$(sysctl -n hw.ncpu)" NO_PYTHON=1 NO_YAML=1 NO_VALGRIND=1 dtc
+              make -C "$RUNNER_TEMP/dtc-1.7.2" -j"$(sysctl -n hw.ncpu)" NO_PYTHON=1 NO_YAML=1 NO_VALGRIND=1 WARNINGS="-Wall" EXTRA_CFLAGS="-Wno-error" dtc
               cp "$RUNNER_TEMP/dtc-1.7.2/dtc" "$host_bin/dtc"
             fi
             if ! command -v unifdef >/dev/null 2>&1; then
