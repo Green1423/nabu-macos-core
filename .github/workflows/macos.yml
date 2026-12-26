@@ -126,6 +126,21 @@ jobs:
         with:
           python-version: "3.13"
 
+      - name: Install host tools
+        run: |
+          # Homebrew LLVM is keg-only and stays off PATH: the driver finds it for the archive/EFI builders,
+          # and everything else uses Xcode's clang. LLD is a separate formula since LLVM 23; the payload step
+          # links the panic screen with ld.lld. Additional tools support NativeMetal and sheng payload builds.
+          # Installed before Check the inputs because tests/build invokes dtc directly.
+          brew install llvm lld mtools dtc cmake ninja pkgconf bison rustup zstd openssl@3 blacktop/tap/ipsw
+          if ! command -v unifdef >/dev/null; then
+            brew install unifdef
+            echo "$(brew --prefix unifdef)/bin" >> "$GITHUB_PATH"
+          fi
+          if [ -d "$(brew --prefix rustup)/bin" ]; then
+            echo "$(brew --prefix rustup)/bin" >> "$GITHUB_PATH"
+          fi
+
       - name: Check the inputs
         id: check
         env:
@@ -178,20 +193,6 @@ jobs:
               out.write(f'board={name}\n')
               out.write(f'work={ctx.work}\n')
           PY
-
-      - name: Install host tools
-        run: |
-          # Homebrew LLVM is keg-only and stays off PATH: the driver finds it for the archive/EFI builders,
-          # and everything else uses Xcode's clang. LLD is a separate formula since LLVM 23; the payload step
-          # links the panic screen with ld.lld. Additional tools support NativeMetal and sheng payload builds.
-          brew install llvm lld mtools dtc cmake ninja pkgconf bison rustup zstd openssl@3 blacktop/tap/ipsw
-          if ! command -v unifdef >/dev/null; then
-            brew install unifdef
-            echo "$(brew --prefix unifdef)/bin" >> "$GITHUB_PATH"
-          fi
-          if [ -d "$(brew --prefix rustup)/bin" ]; then
-            echo "$(brew --prefix rustup)/bin" >> "$GITHUB_PATH"
-          fi
 
       - name: Report the runner toolchain
         run: |
