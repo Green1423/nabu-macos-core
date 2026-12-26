@@ -81,11 +81,27 @@ def compressed_volume(firmware):
             data_at = struct.unpack_from('<H', section, 20)[0]
             if data_at != 24:
                 raise Error('unsupported compressed firmware section header')
+            payload = section[data_at:]
             try:
                 decoder = lzma.LZMADecompressor(format=lzma.FORMAT_ALONE, memlimit=MAX_FV * 2)
-                expanded = decoder.decompress(section[data_at:], max_length=MAX_FV + 1)
+                expanded = decoder.decompress(payload, max_length=MAX_FV + 1)
             except lzma.LZMAError as error:
-                raise Error(f'invalid compressed firmware volume: {error}') from error
+                # Some liblzma builds (e.g. macOS x86_64 Python 3.13) reject LZMA-Alone
+                # streams that carry both a finite uncompressed size in bytes [5:13] and
+                # an end-of-payload marker (as produced by replace_loader() for EDK2).
+                # Retry with unknown size and enforce an exact declared-size match.
+                if len(payload) < 13 or payload[5:13] == b'\xff' * 8:
+                    raise Error(f'invalid compressed firmware volume: {error}') from error
+                declared = int.from_bytes(payload[5:13], 'little')
+                if declared > MAX_FV:
+                    raise Error(f'invalid compressed firmware volume: {error}') from error
+                try:
+                    decoder = lzma.LZMADecompressor(format=lzma.FORMAT_ALONE, memlimit=MAX_FV * 2)
+                    expanded = decoder.decompress(payload[:5] + b'\xff' * 8 + payload[13:], max_length=MAX_FV + 1)
+                except lzma.LZMAError as retry_error:
+                    raise Error(f'invalid compressed firmware volume: {retry_error}') from retry_error
+                if len(expanded) != declared:
+                    raise Error('compressed firmware volume size mismatch')
             if len(expanded) > MAX_FV or not decoder.eof or decoder.unused_data:
                 raise Error('compressed firmware volume exceeds bounds or has trailing data')
             volumes = [(at, content) for at, kind, content in sections(expanded, 0, len(expanded)) if kind == 0x17]
