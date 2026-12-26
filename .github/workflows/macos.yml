@@ -127,18 +127,48 @@ jobs:
           python-version: "3.13"
 
       - name: Install host tools
+        env:
+          STEPS: ${{ inputs.steps }}
         run: |
-          # Homebrew LLVM is keg-only and stays off PATH: the driver finds it for the archive/EFI builders,
-          # and everything else uses Xcode's clang. LLD is a separate formula since LLVM 23; the payload step
-          # links the panic screen with ld.lld. Additional tools support NativeMetal and sheng payload builds.
-          # Installed before Check the inputs because tests/build invokes dtc directly.
-          brew install llvm lld mtools dtc cmake ninja pkgconf bison rustup zstd openssl@3 blacktop/tap/ipsw
-          if ! command -v unifdef >/dev/null; then
-            brew install unifdef
-            echo "$(brew --prefix unifdef)/bin" >> "$GITHUB_PATH"
-          fi
-          if [ -d "$(brew --prefix rustup)/bin" ]; then
-            echo "$(brew --prefix rustup)/bin" >> "$GITHUB_PATH"
+          # Homebrew no longer publishes Intel Tahoe bottles (so `brew install llvm` would build LLVM from source).
+          # On x86_64 macOS 26, reuse pre-installed tools and only install what the requested steps actually need.
+          if [ "$(uname -m)" = "x86_64" ]; then
+            host_bin="$RUNNER_TEMP/host-bin"
+            mkdir -p "$host_bin"
+            if ! command -v dtc >/dev/null 2>&1; then
+              curl -fsSL https://github.com/dgibson/dtc/archive/refs/tags/v1.7.2.tar.gz | tar -xz -C "$RUNNER_TEMP"
+              make -C "$RUNNER_TEMP/dtc-1.7.2" -j"$(sysctl -n hw.ncpu)" NO_PYTHON=1 NO_YAML=1 NO_VALGRIND=1 dtc
+              cp "$RUNNER_TEMP/dtc-1.7.2/dtc" "$host_bin/dtc"
+            fi
+            if ! command -v unifdef >/dev/null 2>&1; then
+              curl -fsSL https://dotat.at/prog/unifdef/unifdef-2.12.tar.gz | tar -xz -C "$RUNNER_TEMP"
+              make -C "$RUNNER_TEMP/unifdef-2.12" unifdef
+              cp "$RUNNER_TEMP/unifdef-2.12/unifdef" "$host_bin/unifdef"
+            fi
+            echo "$host_bin" >> "$GITHUB_PATH"
+            if [[ "$STEPS" == *payload* || "$STEPS" == *userdata* ]]; then
+              missing=()
+              for pair in mformat:mtools zstd:zstd bison:bison pkg-config:pkgconf ipsw:blacktop/tap/ipsw; do
+                cmd=${pair%%:*}; pkg=${pair#*:}
+                if ! command -v "$cmd" >/dev/null 2>&1; then missing+=("$pkg"); fi
+              done
+              if [ "${#missing[@]}" -gt 0 ]; then
+                brew install "${missing[@]}"
+              fi
+            fi
+          else
+            # Homebrew LLVM is keg-only and stays off PATH: the driver finds it for the archive/EFI builders,
+            # and everything else uses Xcode's clang. LLD is a separate formula since LLVM 23; the payload step
+            # links the panic screen with ld.lld. Additional tools support NativeMetal and sheng payload builds.
+            # Installed before Check the inputs because tests/build invokes dtc directly.
+            brew install llvm lld mtools dtc cmake ninja pkgconf bison rustup zstd openssl@3 blacktop/tap/ipsw
+            if ! command -v unifdef >/dev/null; then
+              brew install unifdef
+              echo "$(brew --prefix unifdef)/bin" >> "$GITHUB_PATH"
+            fi
+            if [ -d "$(brew --prefix rustup)/bin" ]; then
+              echo "$(brew --prefix rustup)/bin" >> "$GITHUB_PATH"
+            fi
           fi
 
       - name: Check the inputs
@@ -202,10 +232,15 @@ jobs:
           xcrun --sdk iphoneos --show-sdk-version
           xcrun --sdk iphoneos --find mig
           clang --version | head -n 1
-          "$(brew --prefix llvm)/bin/clang" --version | head -n 1
+          brew_llvm=$(brew --prefix llvm 2>/dev/null || true)
+          if [ -n "$brew_llvm" ] && [ -x "$brew_llvm/bin/clang" ]; then "$brew_llvm/bin/clang" --version | head -n 1; fi
           python3 --version
           missing=0
-          for tool in git make clang cmake ninja pkg-config bison unifdef ld.lld mformat mcopy dtc zstd ipsw xcodebuild; do
+          required=(git make clang cmake ninja unifdef dtc xcodebuild)
+          if [[ "$STEPS" == *payload* || "$STEPS" == *userdata* ]]; then
+            required+=(pkg-config bison ld.lld mformat mcopy zstd ipsw)
+          fi
+          for tool in "${required[@]}"; do
             path=$(command -v "$tool" || true)
             printf '%-10s %s\n' "$tool" "${path:-MISSING}"
             [ -n "$path" ] || missing=1
