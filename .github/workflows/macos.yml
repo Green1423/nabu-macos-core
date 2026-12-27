@@ -67,6 +67,10 @@ on:
         description: Mark Setup as done in the Data seed
         type: boolean
         default: false
+      ci_test_seed:
+        description: Allow a synthetic non-secret platform seed (0000000000000001) for CI payload smoke builds when UNIXNU_UNIQUE_CHIP_ID is unset (NOT for hardware flashing)
+        type: boolean
+        default: false
 
 permissions:
   contents: read
@@ -146,9 +150,17 @@ jobs:
               cp "$RUNNER_TEMP/unifdef-2.12/unifdef" "$host_bin/unifdef"
             fi
             echo "$host_bin" >> "$GITHUB_PATH"
-            if [[ "$STEPS" == *payload* || "$STEPS" == *userdata* ]]; then
+            if [[ "$STEPS" == *payload* ]] && { ! command -v mformat >/dev/null 2>&1 || ! command -v mcopy >/dev/null 2>&1; }; then
+              curl -fsSL https://ftp.gnu.org/gnu/mtools/mtools-4.0.50.tar.gz | tar -xz -C "$RUNNER_TEMP"
+              (cd "$RUNNER_TEMP/mtools-4.0.50" && ./configure --without-x --disable-floppyd && make -j"$(sysctl -n hw.ncpu)" mtools)
+              cp "$RUNNER_TEMP/mtools-4.0.50/mtools" "$host_bin/mtools"
+              ln -sf mtools "$host_bin/mformat"
+              ln -sf mtools "$host_bin/mcopy"
+              ln -sf mtools "$host_bin/mdir"
+            fi
+            if [[ "$STEPS" == *userdata* ]]; then
               missing=()
-              for pair in mformat:mtools zstd:zstd bison:bison pkg-config:pkgconf ipsw:blacktop/tap/ipsw; do
+              for pair in zstd:zstd bison:bison pkg-config:pkgconf ipsw:blacktop/tap/ipsw; do
                 cmd=${pair%%:*}; pkg=${pair#*:}
                 if ! command -v "$cmd" >/dev/null 2>&1; then missing+=("$pkg"); fi
               done
@@ -175,6 +187,7 @@ jobs:
         id: check
         env:
           HAS_CHIP_ID: ${{ secrets.UNIXNU_UNIQUE_CHIP_ID != '' }}
+          CI_TEST_SEED: ${{ inputs.ci_test_seed }}
           OWNER_TRUST_CACHE: ${{ inputs.owner_trust_cache }}
           GROW_GIB: ${{ inputs.grow_gib }}
           SKIP_SETUP: ${{ inputs.skip_setup }}
@@ -222,7 +235,10 @@ jobs:
               sys.exit('::error::board.toml needs [board] name')
           adt = board.get('payload', {}).get('adt', {})
           if 'payload' in os.environ['STEPS'] and adt.get('unique_chip_id') == 'required' and os.environ['HAS_CHIP_ID'] != 'true':
-              sys.exit('::error::this board needs the platform seed for its payload: set the UNIXNU_UNIQUE_CHIP_ID secret')
+              if os.environ.get('CI_TEST_SEED') == 'true':
+                  print('::warning::UNIXNU_UNIQUE_CHIP_ID is unset; ci_test_seed=true enables synthetic seed 0000000000000001 for CI payload smoke testing only (NOT for hardware flashing)')
+              else:
+                  sys.exit('::error::this board needs the platform seed for its payload: set the UNIXNU_UNIQUE_CHIP_ID secret')
           with open(os.environ['GITHUB_OUTPUT'], 'a') as out:
               out.write(f'board={name}\n')
               out.write(f'work={ctx.work}\n')
@@ -241,8 +257,14 @@ jobs:
           python3 --version
           missing=0
           required=(git make clang cmake ninja unifdef dtc xcodebuild)
-          if [[ "$STEPS" == *payload* || "$STEPS" == *userdata* ]]; then
+          if [[ "$STEPS" == *userdata* ]]; then
             required+=(pkg-config bison ld.lld mformat mcopy zstd ipsw)
+          elif [[ "$STEPS" == *payload* ]]; then
+            if [ "$(uname -m)" = "x86_64" ]; then
+              required+=(mformat mcopy)
+            else
+              required+=(pkg-config bison ld.lld mformat mcopy zstd ipsw)
+            fi
           fi
           for tool in "${required[@]}"; do
             path=$(command -v "$tool" || true)
@@ -306,9 +328,14 @@ jobs:
         if: contains(inputs.steps, 'payload')
         env:
           UNIXNU_UNIQUE_CHIP_ID: ${{ secrets.UNIXNU_UNIQUE_CHIP_ID }}
+          CI_TEST_SEED: ${{ inputs.ci_test_seed }}
           SKIP_SETUP: ${{ inputs.skip_setup }}
           OWNER_TRUST_CACHE: ${{ inputs.owner_trust_cache }}
         run: |
+          if [ -z "${UNIXNU_UNIQUE_CHIP_ID:-}" ] && [ "$CI_TEST_SEED" = true ]; then
+            echo "::warning::Using synthetic CI-only test seed 0000000000000001 (NOT for real hardware flashing)"
+            export UNIXNU_UNIQUE_CHIP_ID=0000000000000001
+          fi
           args=()
           if [ -f "$RUNNER_TEMP/trustcache" ]; then
             if [ "$OWNER_TRUST_CACHE" = true ]; then
