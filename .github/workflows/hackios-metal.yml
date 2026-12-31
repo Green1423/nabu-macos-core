@@ -4,11 +4,6 @@ name: HakiOS native Metal macOS 27 build
 # The production payload build calls the same scripts/build-hackios-metal-macos.py.
 on:
   workflow_dispatch:
-  push:
-    paths:
-      - '.github/workflows/hackios-metal.yml'
-      - 'scripts/build-hackios-metal-macos.py'
-      - 'patches/hackios/**'
 
 permissions:
   contents: read
@@ -69,10 +64,10 @@ jobs:
           key: hackios-macos27-${{ hashFiles('scripts/build-hackios-metal-macos.py') }}
           restore-keys: hackios-macos27-
 
-      - name: Build HakiOS Metal bundle (toolchain smoke test)
+      - name: Build HakiOS Metal bundle
         run: |
           set -euo pipefail
-          python3 scripts/build-hackios-metal-macos.py --original-transport --jobs "$(sysctl -n hw.ncpu)" --out build/hackios-metal-macos27
+          python3 scripts/build-hackios-metal-macos.py --jobs "$(sysctl -n hw.ncpu)" --out build/hackios-metal-macos27
 
       - name: Verify and inspect the bundle
         run: |
