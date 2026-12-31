@@ -40,7 +40,16 @@ jobs:
 
       - name: Build the SHNGROOT root image from the macOS 27.3 IPSW
         run: |
+          set -euo pipefail
           ./unixnu build userdata --os macos-27 -D device
+          img=$(find out -name userdata-root.img -print -quit)
+          report=$(dirname "$img")/userdata-root.json
+          python3 scripts/add-root-policy-objects.py \
+            --image "$img" \
+            --policies device/scripts/policies/macos-27.3-26C5035r \
+            --tables "$(dirname "$img")/root-policy-tables" \
+            --report "$report" \
+            --apply
 
       - name: Compress and split the private root image
         run: |
