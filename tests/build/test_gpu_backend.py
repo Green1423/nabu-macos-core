@@ -68,7 +68,7 @@ class GpuBackendSelectionTests(unittest.TestCase):
         )
 
         # Reject invalid backend and native on legacy non-27 targets
-        with self.assertRaisesRegex(Error, 'gpu_backend must be native or m2v'):
+        with self.assertRaisesRegex(Error, 'gpu_backend must be native, hackios or m2v'):
             runtime.resolve_gpu_backend(argparse.Namespace(gpu_backend=None), macos_spec, {'UNIXNU_GPU_BACKEND': 'bogus'})
         with self.assertRaisesRegex(Error, 'requires target macos27 or ios27'):
             runtime.resolve_gpu_backend(argparse.Namespace(gpu_backend='native'), ios17_spec, {})
