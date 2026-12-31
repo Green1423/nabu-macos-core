@@ -235,10 +235,9 @@ def ensure_mesa_build(source, mesa_src, mesa_root, env, jobs):
     cross = mesa_root / 'cross-macos-arm64e.ini'
     write_cross_file(cross, sdk, env)
     build = mesa_root / 'build-arm64e-macos27'
-    meson = env['PATH'].split(os.pathsep)[0]
-    meson = Path(meson) / 'meson'
-    if not meson.is_file():
-        raise SystemExit(f'meson is missing from {meson}')
+    meson = shutil.which('meson', path=env['PATH'])
+    if not meson:
+        raise SystemExit('meson is missing from PATH')
     setup_stamp = build / '.hackios-setup-stamp'
     setup_id = hashlib.sha256(cross.read_bytes()).hexdigest()
     if not (build / 'build.ninja').is_file() or not setup_stamp.is_file() or setup_stamp.read_text().strip() != setup_id:
@@ -257,7 +256,9 @@ def ensure_mesa_build(source, mesa_src, mesa_root, env, jobs):
         ]
         run([meson, 'setup', build, mesa_src, *options], env=env)
         setup_stamp.write_text(setup_id + '\n')
-    ninja = Path(env['PATH'].split(os.pathsep)[0]) / 'ninja'
+    ninja = shutil.which('ninja', path=env['PATH'])
+    if not ninja:
+        raise SystemExit('ninja is missing from PATH')
     run([ninja, '-C', build, '-j', str(jobs), *MESA_ARCHIVES], env=env)
     for name in MESA_ARCHIVES:
         archive = build / name
