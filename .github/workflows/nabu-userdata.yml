@@ -1,0 +1,140 @@
+name: Build nabu macOS userdata root image
+
+on:
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+jobs:
+  userdata:
+    runs-on: macos-26
+    timeout-minutes: 240
+    steps:
+      - name: Check out UniXNU
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          submodules: false
+          persist-credentials: false
+
+      - name: Check out the pinned nabu device repository
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          repository: Green1423/nabu-macos
+          ref: fcddb436868739bb8b5be1c4d108dc25db4e0152
+          path: device
+          submodules: false
+          persist-credentials: false
+
+      - uses: actions/setup-python@5fda3b95a4ea91299a34e894583c3862153e4b97 # v7.0.0
+        with:
+          python-version: "3.13"
+
+      - name: Install userdata host tools
+        run: |
+          command -v ipsw >/dev/null 2>&1 || brew install blacktop/tap/ipsw
+          command -v zstd >/dev/null 2>&1 || brew install zstd
+          test -x /usr/bin/aea
+          test -x /usr/bin/hdiutil
+          zstd --version
+
+      - name: Build the SHNGROOT root image from the macOS 27.3 IPSW
+        run: |
+          ./unixnu build userdata --os macos-27 -D device
+
+      - name: Compress and split the private root image
+        run: |
+          set -euo pipefail
+          img=$(find out -name userdata-root.img -print -quit)
+          report=$(dirname "$img")/userdata-root.json
+          test -s "$img"
+          test -s "$report"
+          mkdir -p ci-userdata
+          cp "$report" ci-userdata/userdata-root.json
+          ls -lh "$img"
+          zstd -T0 -1 --long=27 -f "$img" -o ci-userdata/userdata-root.img.zst
+          rm -f "$img" "$report"
+          rm -rf out/ipsw
+          python3 - <<'PY'
+          import hashlib, json, pathlib
+          root = pathlib.Path('ci-userdata')
+          source = root / 'userdata-root.img.zst'
+          part_size = 1800 * 1024 * 1024
+          parts = []
+          with source.open('rb') as src:
+              index = 0
+              while True:
+                  chunk = src.read(part_size)
+                  if not chunk:
+                      break
+                  path = root / f'userdata-root.img.zst.part-{index:04d}'
+                  path.write_bytes(chunk)
+                  parts.append((path, len(chunk)))
+                  index += 1
+          source.unlink()
+          sums = []
+          for path, size in parts:
+              digest = hashlib.sha256()
+              with path.open('rb') as handle:
+                  while True:
+                      chunk = handle.read(8 * 1024 * 1024)
+                      if not chunk:
+                          break
+                      digest.update(chunk)
+              sums.append(f'{digest.hexdigest()}  {path.name}')
+              print(f'{path.name} {size} bytes sha256 {digest.hexdigest()}')
+          (root / 'SHA256SUMS').write_text('\n'.join(sums) + '\n')
+          print(f'image_bytes={json.loads((root / "userdata-root.json").read_text())["image_bytes"]}')
+          print(f'parts={len(parts)}')
+          PY
+          du -sh ci-userdata
+
+      - name: Publish parts to a private release
+        env:
+          GITHUB_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          tag="nabu-userdata-run-${GITHUB_RUN_ID}-attempt-${GITHUB_RUN_ATTEMPT}"
+          python3 - "$tag" <<'PY'
+          import json, os, sys
+          body = (
+              'Private macOS 27.3 root filesystem (SHNGROOT v2) for the authorized nabu deployment. '
+              'Apple-derived data: keep private and delete after the verified installation. '
+              'See userdata-root.json for sizes and hashes; uploads are compressed with zstd and split into <2 GiB parts.'
+          )
+          json.dump({
+              'tag_name': sys.argv[1],
+              'name': 'nabu macOS 27.3 userdata root image ' + os.environ['GITHUB_RUN_ID'],
+              'body': body,
+              'draft': False,
+              'prerelease': True,
+              'make_latest': 'false',
+          }, open('release-request.json', 'w'))
+          PY
+          curl -fsS -X POST \
+            -H "Authorization: Bearer $GITHUB_TOKEN" \
+            -H "Accept: application/vnd.github+json" \
+            -H "X-GitHub-Api-Version: 2022-11-28" \
+            "https://api.github.com/repos/$GITHUB_REPOSITORY/releases" \
+            -d @release-request.json > release-response.json
+          upload_url=$(python3 -c 'import json; print(json.load(open("release-response.json"))["upload_url"].split("{")[0])')
+          release_url=$(python3 -c 'import json; print(json.load(open("release-response.json"))["html_url"])')
+          echo "private release: $release_url" >> "$GITHUB_STEP_SUMMARY"
+          upload() {
+            file="$1"
+            name=$(basename "$file")
+            curl -fsS --retry 3 --retry-delay 5 -X POST \
+              -H "Authorization: Bearer $GITHUB_TOKEN" \
+              -H "Accept: application/vnd.github+json" \
+              -H "X-GitHub-Api-Version: 2022-11-28" \
+              -H "Content-Type: application/octet-stream" \
+              --data-binary "@$file" \
+              "$upload_url?name=$name" > /dev/null
+            echo "uploaded $name"
+          }
+          upload ci-userdata/SHA256SUMS
+          upload ci-userdata/userdata-root.json
+          for part in ci-userdata/userdata-root.img.zst.part-*; do
+            upload "$part"
+          done
+          echo "release=$release_url"
