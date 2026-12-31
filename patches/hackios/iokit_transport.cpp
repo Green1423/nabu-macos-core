@@ -19,6 +19,7 @@
 
 #include <cerrno>
 #include <cinttypes>
+#include <cstdarg>
 #include <cstdint>
 #include <cstdio>
 #include <cstring>
@@ -36,6 +37,40 @@ constexpr uint32_t kTunnelMagic = 0x4e544e4c;   // 'NTNL'
 constexpr uint32_t kPluginOpenType = 0x4147;
 constexpr uint64_t kIovaAlign = 0x4000;        // HakiOS Adreno BO granularity (16 KiB)
 constexpr uint64_t kPageAlign = 0x1000;
+
+// The m2v driver's stream marker (AGXAccelerator open types 0x41477xxx) is
+// consumed before any normal user-client admission and reaches IOLog.  Use it
+// for the few transport milestones the kernel log can retain after a failed
+// WindowServer start.  A marker open is deliberately fire-and-forget.
+void kernelLogText(const char* text)
+{
+    io_service_t service = IOServiceGetMatchingService(kIOMainPortDefault, IOServiceMatching("AGXAccelerator"));
+    if (!service) return;
+    auto mark = [service](uint32_t value) {
+        io_connect_t connection = 0;
+        if (IOServiceOpen(service, mach_task_self(), 0x41470000u | value, &connection) == KERN_SUCCESS && connection) {
+            IOServiceClose(connection);
+        }
+    };
+    mark(0x7fff);
+    unsigned count = 0;
+    for (const unsigned char* at = reinterpret_cast<const unsigned char*>(text); at && *at && count < 180; ++at, ++count) {
+        const unsigned char ch = (*at >= 32 && *at < 127) ? *at : '?';
+        mark(0x7000u | ch);
+    }
+    mark(0x7fff);
+    IOObjectRelease(service);
+}
+
+void kernelLogFormat(const char* format, ...)
+{
+    char text[220];
+    va_list args;
+    va_start(args, format);
+    std::vsnprintf(text, sizeof text, format, args);
+    va_end(args);
+    kernelLogText(text);
+}
 
 int posixError(kern_return_t result)
 {
@@ -635,9 +670,16 @@ private:
 std::unique_ptr<Transport> openKernelGpu(std::string* why)
 {
     auto api = std::make_unique<NativeApi>();
-    if (!api->open(why)) return nullptr;
+    if (!api->open(why)) {
+        kernelLogFormat("HK FAIL open: %s", why ? why->c_str() : "unknown");
+        return nullptr;
+    }
     auto transport = std::make_unique<NativeAdrenoTransport>(std::move(api));
-    if (transport->initialize(why)) return nullptr;
+    if (transport->initialize(why)) {
+        kernelLogFormat("HK FAIL init: %s", why ? why->c_str() : "unknown");
+        return nullptr;
+    }
+    kernelLogText("HK OK abi=2 chip=6040001");
     return transport;
 }
 
