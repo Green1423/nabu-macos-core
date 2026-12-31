@@ -1,0 +1,1272 @@
+diff --git a/board.toml b/board.toml
+index 23b0e8a..ada1813 100644
+--- a/board.toml
++++ b/board.toml
+@@ -231,7 +231,7 @@ kernel_args = [
+   "-v", "serial=3", "cpus=8", "smp=1",
+   "kt_fixed_zones=120", "-no_slto_panic", "interrupt-masked-debug-mode=0",
+   "sched_preemption_disable_debug_mode=0", "validation_disables=0x11040",
+-  "vm_compression_limit=524288", "cpufreq=3",
++  "vm_compression_limit=524288", "cpufreq=3", "nabu-thermal=1",
+   "use_contiguous_hint=0",
+   "native-source-storage=1", "native-ufs-root=1",
+   "data-persist=2", "no-blank=1",
+diff --git a/package/NabuBacklight.cpp b/package/NabuBacklight.cpp
+index 48e24ff..e06d2f3 100644
+--- a/package/NabuBacklight.cpp
++++ b/package/NabuBacklight.cpp
+@@ -23,6 +23,7 @@ extern "C" {
+ extern kmod_info_t g_kernel_kmod_info;
+ void nabu_backlight_static_init(void) __asm__("__GLOBAL__sub_I_NabuBacklight.cpp");
+ void nabu_backlight_probe(void);
++void nabu_backlight_cap(uint32_t permille);
+ IOReturn sheng_backlight_set_level(int32_t level_q16);
+ }
+ 
+@@ -142,6 +143,8 @@ class NabuBacklight : public IOService {
+     uint32_t from = 0;
+     uint32_t to = 0;
+     uint32_t target = kMaxLevel / 2;
++    uint32_t cap = kMaxLevel;
++    uint32_t pendingCap = kMaxLevel;
+     uint64_t startAbs = 0;
+     uint64_t periodAbs = 0;
+     bool published = false;
+@@ -254,14 +257,20 @@ class NabuBacklight : public IOService {
+     static void requestFired(OSObject *owner, IOTimerEventSource *) {
+         NabuBacklight *self = static_cast<NabuBacklight *>(owner);
+         if (!self) return;
++        const uint32_t previousCap = self->cap;
++        self->cap = __atomic_load_n(&self->pendingCap, __ATOMIC_ACQUIRE);
+         const uint64_t req = __atomic_exchange_n(&gRequest, 0ull, __ATOMIC_ACQUIRE);
+         if (req >> 63) {
+             self->beginFade(static_cast<uint32_t>((req >> 16) & 0xffffu), static_cast<uint32_t>(req & 0xffffu));
+         }
++        if (previousCap != self->cap) self->setLevel(self->level);
+     }
+ 
+     void setLevel(uint32_t value) {
+-        target = clampLevel(value);
++        // Keep the logical fade and the user's request intact during throttling.
++        const uint32_t next = clampLevel(value > cap ? cap : value);
++        if (next == target) return;
++        target = next;
+         kick();
+         armTick();
+     }
+@@ -407,7 +416,8 @@ public:
+         blEnValid = hasBlEn;
+         blEnBase = initBlEn;
+         blEnabled = !hasBlEn || ((initBlEn & kBlEnBit) != 0);
+-        level = to = target = initLevel ? initLevel : (kMaxLevel / 2);
++        // A thermal event alone must never turn a dark panel on.
++        level = to = target = blEnabled ? initLevel : 0;
+         written = (int32_t)initLevel;
+ 
+         loop = IOWorkLoop::workLoop();
+@@ -448,6 +458,12 @@ public:
+         publish(goal);
+     }
+ 
++    void queueCap(uint32_t permille) {
++        // The existing work loop owns the KTZ8866 bus and all fade state.
++        __atomic_store_n(&pendingCap, kMaxLevel * permille / 1000u, __ATOMIC_RELEASE);
++        request->setTimeoutUS(1);
++    }
++
+     IOReturn setProperties(OSObject *properties) override {
+         OSDictionary *dict = OSDynamicCast(OSDictionary, properties);
+         if (!dict) return kIOReturnBadArgument;
+@@ -482,6 +498,12 @@ const OSMetaClass *NabuBacklight::getMetaClass() const {
+ OSMetaClassConstructorInit(NabuBacklight, IOService, )
+ OSDefineDefaultStructors(NabuBacklight, IOService)
+ 
++extern "C" void nabu_backlight_cap(uint32_t permille) {
++    if (permille < 600u || permille > 1000u) return;
++    NabuBacklight *self = __atomic_load_n(&gBacklightInstance, __ATOMIC_ACQUIRE);
++    if (self) self->queueCap(permille);
++}
++
+ extern "C" IOReturn sheng_backlight_set_level(int32_t level_q16) {
+     NabuBacklight *self = __atomic_load_n(&gBacklightInstance, __ATOMIC_ACQUIRE);
+     if (!self) return kIOReturnUnsupported;
+diff --git a/package/NabuCpuFreq.cpp b/package/NabuCpuFreq.cpp
+index 1c7cb78..197cc3f 100644
+--- a/package/NabuCpuFreq.cpp
++++ b/package/NabuCpuFreq.cpp
+@@ -1,12 +1,17 @@
+ // SPDX-License-Identifier: BSD-2-Clause-Patent
+ // SM8150 / Snapdragon 860 OSM v1 CPU + L3 Frequency Booster for Xiaomi Pad 5 (nabu).
+ // Gated by boot-arg `cpufreq=<mode>` (0=off, 1=balanced ~75%, 2=max non-turbo, 3=max LUT with HW LMh 85C clamp).
++#ifndef NABU_THERMAL_HOST_TEST
+ #include <IOKit/IODeviceMemory.h>
+ #include <IOKit/IOLib.h>
+ #include <kern/clock.h>
+ #include <kern/thread_call.h>
+ #include <pexpert/pexpert.h>
++#endif
+ #include <stdint.h>
++#include "thermal/NabuThermal.h"
++
++extern "C" void nabu_backlight_cap(uint32_t permille);
+ 
+ namespace {
+ 
+@@ -17,7 +22,7 @@ constexpr uint32_t kRegFreqLut       = 0x110u;
+ constexpr uint32_t kRegCurrentVote   = 0x704u;
+ constexpr uint32_t kRegPerfState     = 0x920u;
+ constexpr uint32_t kLutRowStride     = 0x020u;
+-constexpr uint32_t kLutMaxEntries    = 40u;
++constexpr uint32_t kLutMaxEntries    = NabuThermal::kMaxRows;
+ constexpr uint32_t kXoRateKhz        = 19200u;
+ constexpr uint32_t kCpuHwFallbackKhz = 300000u;
+ 
+@@ -25,30 +30,34 @@ struct OsmDomainSpec {
+     const char *name;
+     uint64_t physBase;
+     uint32_t coreCount;
++    uint32_t floorKhz;
+ };
+ 
+ constexpr OsmDomainSpec kDomains[4] = {
+-    {"L3",     0x18321000ULL, 1u},
+-    {"Silver", 0x18323000ULL, 4u},
+-    {"Gold",   0x18325800ULL, 3u},
+-    {"Prime",  0x18327800ULL, 1u},
++    {"L3",     0x18321000ULL, 1u, 0u},
++    {"Silver", 0x18323000ULL, 4u, 1000000u},
++    {"Gold",   0x18325800ULL, 3u, 1100000u},
++    {"Prime",  0x18327800ULL, 1u, 1100000u},
+ };
+ 
+ struct OsmDomainState {
+     IOMemoryMap *map;
+     volatile uint32_t *regs;
+     uint32_t lutCount;
+-    uint32_t targetIdx;
+-    uint32_t targetKhz;
+-    uint32_t maxKhz;
++    NabuThermal::Rows rows;
+     bool enabled;
+     bool perCoreDcvs;
+ };
+ 
+ static OsmDomainState gDomains[4];
+-static uint32_t gCpuFreqMode;
+ static bool gStarted;
+-static thread_call_t gReVoteCall;
++static thread_call_t gPollCall;
++static IOMemoryMap *gTsensMaps[2];
++static const volatile uint32_t *gTsens[2];
++static unsigned gThermalMode;
++static uint32_t gStep, gMost;
++static unsigned gTicks;
++static bool gReVotePending;
+ 
+ static inline uint32_t read32(volatile uint32_t *base, uint32_t offset) {
+     return base[offset >> 2];
+@@ -64,15 +73,17 @@ static uint32_t currentVoteMhz(volatile uint32_t *regs) {
+     return (lval * kXoRateKhz) / 1000u;
+ }
+ 
+-static void applyVote(const OsmDomainSpec &spec, const OsmDomainState &st) {
++static void applyVote(const OsmDomainSpec &spec, const OsmDomainState &st, uint32_t row) {
+     if (!st.enabled || !st.regs || st.lutCount == 0) return;
+-    write32(st.regs, kRegPerfState, st.targetIdx);
++    write32(st.regs, kRegPerfState, row);
+     if (st.perCoreDcvs) {
+         for (uint32_t c = 1; c < spec.coreCount; ++c) {
+-            write32(st.regs, kRegPerfState + c * 4u, st.targetIdx);
++            write32(st.regs, kRegPerfState + c * 4u, row);
+         }
+     }
++#ifndef NABU_THERMAL_HOST_TEST
+     __asm__ volatile("dsb sy" ::: "memory");
++#endif
+ }
+ 
+ static void initDomain(unsigned idx, uint32_t mode) {
+@@ -118,6 +129,7 @@ static void initDomain(unsigned idx, uint32_t mode) {
+     uint32_t nonTurboKhz = 0;
+     bool haveNonTurbo = false;
+     uint32_t lutKhz[kLutMaxEntries] = {};
++    uint64_t turboMask = 0;
+ 
+     for (uint32_t i = 0; i < kLutMaxEntries; ++i) {
+         const uint32_t row = read32(regs, kRegFreqLut + i * kLutRowStride);
+@@ -137,6 +149,8 @@ static void initDomain(unsigned idx, uint32_t mode) {
+             nonTurboIdx = i;
+             nonTurboKhz = khz;
+             haveNonTurbo = true;
++        } else {
++            turboMask |= 1ULL << i;
+         }
+         prevKhz = khz;
+     }
+@@ -160,33 +174,74 @@ static void initDomain(unsigned idx, uint32_t mode) {
+     st.map = map;
+     st.regs = regs;
+     st.lutCount = count;
+-    st.targetIdx = targetIdx;
+-    st.targetKhz = targetKhz;
+-    st.maxKhz = lastKhz;
++    st.rows.build(targetIdx, lutKhz, turboMask, spec.coreCount, spec.floorKhz);
++    if (st.rows.steps > gMost) gMost = st.rows.steps;
+     st.enabled = true;
+     st.perCoreDcvs = perCoreDcvs;
+ 
+-    applyVote(spec, st);
+-    IODelay(200);
+-    const uint32_t postMhz = currentVoteMhz(regs);
+-
+-    IOLog("NabuCpuFreq: %s lut=%u dcvs=%u init=%uMHz(idx=%u) -> vote idx=%u(%uMHz, max=%uMHz) cur=%uMHz\n",
++    IOLog("NabuCpuFreq: %s lut=%u dcvs=%u init=%uMHz(idx=%u) target=%u(%uMHz, max=%uMHz) floor=%u\n",
+           spec.name, count, perCoreDcvs ? 1u : 0u, initMhz, initPerf,
+-          targetIdx, targetKhz / 1000u, lastKhz / 1000u, postMhz);
++          targetIdx, targetKhz / 1000u, lastKhz / 1000u, st.rows.row(st.rows.steps));
++}
++
++static void mapSensors() {
++    for (unsigned c = 0; c < 2; ++c) {
++        IODeviceMemory *mem = IODeviceMemory::withRange(NabuThermal::kBanks[c], NabuThermal::kWindowBytes);
++        IOMemoryMap *map = mem ? mem->map(kIOMapAnywhere | kIOMapInhibitCache) : nullptr;
++        if (mem) mem->release();
++        if (!map || !map->getVirtualAddress()) {
++            if (map) map->release();
++            IOLog("NabuThermal: TSENS%u unavailable\n", c);
++            continue;
++        }
++        gTsensMaps[c] = map; // Retained for the lifetime of the built-in driver.
++        gTsens[c] = reinterpret_cast<const volatile uint32_t *>(map->getVirtualAddress());
++    }
++    if (!gTsens[0] && !gTsens[1]) gThermalMode = 0;
+ }
+ 
+-static void reVoteCallback(thread_call_param_t, thread_call_param_t) {
++// The initial request, the one-shot re-vote and the limiter share one writer.
++// Sample first, including at boot and +10 s, so neither can undo a hot cap.
++static void updateVotes(bool force) {
++    const uint32_t before = gStep;
++    if (gThermalMode) {
++        const auto sample = NabuThermal::scan(gTsens);
++        if (gThermalMode == 2) gStep = NabuThermal::nextStep(gStep, gMost, sample);
++        if (before != gStep || force || gTicks % 10 == 0) {
++            IOLog("NabuThermal: mode=%u banks=%u sensor=%d tenths=%d step=%u/%u rows=%u,%u,%u\n",
++                  gThermalMode, sample.banks, sample.sensor, sample.hottest, gStep, gMost,
++                  gDomains[1].rows.row(gStep), gDomains[2].rows.row(gStep), gDomains[3].rows.row(gStep));
++        }
++    }
++    if (before == gStep && !force) return;
+     for (unsigned i = 0; i < 4; ++i) {
+         const OsmDomainSpec &spec = kDomains[i];
+         const OsmDomainState &st = gDomains[i];
+         if (!st.enabled || !st.regs) continue;
+-        const uint32_t beforeMhz = currentVoteMhz(st.regs);
+-        applyVote(spec, st);
+-        IODelay(200);
+-        const uint32_t afterMhz = currentVoteMhz(st.regs);
+-        IOLog("NabuCpuFreq: re-vote(+10s) %s idx=%u(%uMHz) before=%uMHz after=%uMHz\n",
+-              spec.name, st.targetIdx, st.targetKhz / 1000u, beforeMhz, afterMhz);
++        const uint32_t row = st.rows.row(gStep);
++        if (!force && row == st.rows.row(before)) continue;
++        applyVote(spec, st, row);
++        if (force) {
++            IODelay(200);
++            IOLog("NabuCpuFreq: %s %s idx=%u cur=%uMHz\n", gTicks ? "re-vote" : "initial",
++                  spec.name, row, currentVoteMhz(st.regs));
++        }
+     }
++    if (before != gStep) nabu_backlight_cap(th_backlight_cap(gStep, gMost, 600));
++}
++
++static void schedulePoll() {
++    uint64_t deadline = 0;
++    clock_interval_to_deadline(gThermalMode ? 1u : 10u, NSEC_PER_SEC, &deadline);
++    thread_call_enter_delayed(gPollCall, deadline);
++}
++
++static void pollCallback(thread_call_param_t, thread_call_param_t) {
++    ++gTicks;
++    const bool force = gReVotePending && (!gThermalMode || gTicks == 10);
++    if (force) gReVotePending = false;
++    updateVotes(force);
++    if (gThermalMode) schedulePoll();
+ }
+ 
+ }  // namespace
+@@ -196,24 +251,29 @@ extern "C" void nabu_cpufreq_start(void) {
+     gStarted = true;
+ 
+     unsigned mode = 0;
+-    if (!PE_parse_boot_argn("cpufreq", &mode, sizeof(mode)) || mode < 1u) {
+-        return;
+-    }
+-    gCpuFreqMode = mode;
+-    IOLog("NabuCpuFreq: SM8150 OSM v1 boost starting (cpufreq=%u)\n", mode);
++    PE_parse_boot_argn("cpufreq", &mode, sizeof(mode));
++    PE_parse_boot_argn("nabu-thermal", &gThermalMode, sizeof(gThermalMode));
++    if (gThermalMode > 2) gThermalMode = 0;
++    if (!mode && !gThermalMode) return;
+ 
+-    bool anyEnabled = false;
+-    for (unsigned i = 0; i < 4; ++i) {
+-        initDomain(i, mode);
+-        if (gDomains[i].enabled) anyEnabled = true;
++    gPollCall = thread_call_allocate_with_options(pollCallback, nullptr,
++        THREAD_CALL_PRIORITY_KERNEL, THREAD_CALL_OPTIONS_ONCE);
++    if (!gPollCall) {
++        IOLog("NabuCpuFreq: no timer, leaving firmware requests untouched\n");
++        return;
+     }
+-
+-    if (anyEnabled) {
+-        gReVoteCall = thread_call_allocate(reVoteCallback, nullptr);
+-        if (gReVoteCall) {
+-            uint64_t deadline = 0;
+-            clock_interval_to_deadline(10u, NSEC_PER_SEC, &deadline);
+-            thread_call_enter_delayed(gReVoteCall, deadline);
++    if (gThermalMode) mapSensors();
++    if (mode) {
++        IOLog("NabuCpuFreq: SM8150 OSM v1 boost starting (cpufreq=%u)\n", mode);
++        for (unsigned i = 0; i < 4; ++i) {
++            initDomain(i, mode);
++            if (gDomains[i].enabled) gReVotePending = true;
+         }
+     }
++    if (!gThermalMode && !gReVotePending) {
++        thread_call_free(gPollCall);
++        return;
++    }
++    updateVotes(gReVotePending);
++    schedulePoll();
+ }
+diff --git a/package/thermal/APSL-2.0 b/package/thermal/APSL-2.0
+new file mode 100644
+index 0000000..4fc3393
+--- /dev/null
++++ b/package/thermal/APSL-2.0
+@@ -0,0 +1,376 @@
++Valid-License-Identifier: APSL-2.0
++SPDX-URL: https://spdx.org/licenses/APSL-2.0.html
++Usage-Guide:
++  Apple's licence: the kernel's release (kernel/UPSTREAM), with kernel/overlay and kernel/patches, which
++  extend and change it; and HakiOS's, whose files keep it where they went (userland/, the loader
++  in arch/arm64/boot, kernel/deps, and the files of components/ that came from userland/). A file of
++  Apple's keeps Apple's licence header as Apple wrote it. NOTICE.md has the whole list.
++License-Text:
++
++APPLE PUBLIC SOURCE LICENSE
++Version 2.0 - August 6, 2003
++
++Please read this License carefully before downloading this software.
++By downloading or using this software, you are agreeing to be bound by
++the terms of this License. If you do not or cannot agree to the terms
++of this License, please do not download or use the software.
++
++1. General; Definitions. This License applies to any program or other
++work which Apple Computer, Inc. ("Apple") makes publicly available and
++which contains a notice placed by Apple identifying such program or
++work as "Original Code" and stating that it is subject to the terms of
++this Apple Public Source License version 2.0 ("License"). As used in
++this License:
++
++1.1 "Applicable Patent Rights" mean: (a) in the case where Apple is
++the grantor of rights, (i) claims of patents that are now or hereafter
++acquired, owned by or assigned to Apple and (ii) that cover subject
++matter contained in the Original Code, but only to the extent
++necessary to use, reproduce and/or distribute the Original Code
++without infringement; and (b) in the case where You are the grantor of
++rights, (i) claims of patents that are now or hereafter acquired,
++owned by or assigned to You and (ii) that cover subject matter in Your
++Modifications, taken alone or in combination with Original Code.
++
++1.2 "Contributor" means any person or entity that creates or
++contributes to the creation of Modifications.
++
++1.3 "Covered Code" means the Original Code, Modifications, the
++combination of Original Code and any Modifications, and/or any
++respective portions thereof.
++
++1.4 "Externally Deploy" means: (a) to sublicense, distribute or
++otherwise make Covered Code available, directly or indirectly, to
++anyone other than You; and/or (b) to use Covered Code, alone or as
++part of a Larger Work, in any way to provide a service, including but
++not limited to delivery of content, through electronic communication
++with a client other than You.
++
++1.5 "Larger Work" means a work which combines Covered Code or portions
++thereof with code not governed by the terms of this License.
++
++1.6 "Modifications" mean any addition to, deletion from, and/or change
++to, the substance and/or structure of the Original Code, any previous
++Modifications, the combination of Original Code and any previous
++Modifications, and/or any respective portions thereof. When code is
++released as a series of files, a Modification is: (a) any addition to
++or deletion from the contents of a file containing Covered Code;
++and/or (b) any new file or other representation of computer program
++statements that contains any part of Covered Code.
++
++1.7 "Original Code" means (a) the Source Code of a program or other
++work as originally made available by Apple under this License,
++including the Source Code of any updates or upgrades to such programs
++or works made available by Apple under this License, and that has been
++expressly identified by Apple as such in the header file(s) of such
++work; and (b) the object code compiled from such Source Code and
++originally made available by Apple under this License.
++
++1.8 "Source Code" means the human readable form of a program or other
++work that is suitable for making modifications to it, including all
++modules it contains, plus any associated interface definition files,
++scripts used to control compilation and installation of an executable
++(object code).
++
++1.9 "You" or "Your" means an individual or a legal entity exercising
++rights under this License. For legal entities, "You" or "Your"
++includes any entity which controls, is controlled by, or is under
++common control with, You, where "control" means (a) the power, direct
++or indirect, to cause the direction or management of such entity,
++whether by contract or otherwise, or (b) ownership of fifty percent
++(50%) or more of the outstanding shares or beneficial ownership of
++such entity.
++
++2. Permitted Uses; Conditions & Restrictions. Subject to the terms
++and conditions of this License, Apple hereby grants You, effective on
++the date You accept this License and download the Original Code, a
++world-wide, royalty-free, non-exclusive license, to the extent of
++Apple's Applicable Patent Rights and copyrights covering the Original
++Code, to do the following:
++
++2.1 Unmodified Code. You may use, reproduce, display, perform,
++internally distribute within Your organization, and Externally Deploy
++verbatim, unmodified copies of the Original Code, for commercial or
++non-commercial purposes, provided that in each instance:
++
++(a) You must retain and reproduce in all copies of Original Code the
++copyright and other proprietary notices and disclaimers of Apple as
++they appear in the Original Code, and keep intact all notices in the
++Original Code that refer to this License; and
++
++(b) You must include a copy of this License with every copy of Source
++Code of Covered Code and documentation You distribute or Externally
++Deploy, and You may not offer or impose any terms on such Source Code
++that alter or restrict this License or the recipients' rights
++hereunder, except as permitted under Section 6.
++
++2.2 Modified Code. You may modify Covered Code and use, reproduce,
++display, perform, internally distribute within Your organization, and
++Externally Deploy Your Modifications and Covered Code, for commercial
++or non-commercial purposes, provided that in each instance You also
++meet all of these conditions:
++
++(a) You must satisfy all the conditions of Section 2.1 with respect to
++the Source Code of the Covered Code;
++
++(b) You must duplicate, to the extent it does not already exist, the
++notice in Exhibit A in each file of the Source Code of all Your
++Modifications, and cause the modified files to carry prominent notices
++stating that You changed the files and the date of any change; and
++
++(c) If You Externally Deploy Your Modifications, You must make
++Source Code of all Your Externally Deployed Modifications either
++available to those to whom You have Externally Deployed Your
++Modifications, or publicly available. Source Code of Your Externally
++Deployed Modifications must be released under the terms set forth in
++this License, including the license grants set forth in Section 3
++below, for as long as you Externally Deploy the Covered Code or twelve
++(12) months from the date of initial External Deployment, whichever is
++longer. You should preferably distribute the Source Code of Your
++Externally Deployed Modifications electronically (e.g. download from a
++web site).
++
++2.3 Distribution of Executable Versions. In addition, if You
++Externally Deploy Covered Code (Original Code and/or Modifications) in
++object code, executable form only, You must include a prominent
++notice, in the code itself as well as in related documentation,
++stating that Source Code of the Covered Code is available under the
++terms of this License with information on how and where to obtain such
++Source Code.
++
++2.4 Third Party Rights. You expressly acknowledge and agree that
++although Apple and each Contributor grants the licenses to their
++respective portions of the Covered Code set forth herein, no
++assurances are provided by Apple or any Contributor that the Covered
++Code does not infringe the patent or other intellectual property
++rights of any other entity. Apple and each Contributor disclaim any
++liability to You for claims brought by any other entity based on
++infringement of intellectual property rights or otherwise. As a
++condition to exercising the rights and licenses granted hereunder, You
++hereby assume sole responsibility to secure any other intellectual
++property rights needed, if any. For example, if a third party patent
++license is required to allow You to distribute the Covered Code, it is
++Your responsibility to acquire that license before distributing the
++Covered Code.
++
++3. Your Grants. In consideration of, and as a condition to, the
++licenses granted to You under this License, You hereby grant to any
++person or entity receiving or distributing Covered Code under this
++License a non-exclusive, royalty-free, perpetual, irrevocable license,
++under Your Applicable Patent Rights and other intellectual property
++rights (other than patent) owned or controlled by You, to use,
++reproduce, display, perform, modify, sublicense, distribute and
++Externally Deploy Your Modifications of the same scope and extent as
++Apple's licenses under Sections 2.1 and 2.2 above.
++
++4. Larger Works. You may create a Larger Work by combining Covered
++Code with other code not governed by the terms of this License and
++distribute the Larger Work as a single product. In each such instance,
++You must make sure the requirements of this License are fulfilled for
++the Covered Code or any portion thereof.
++
++5. Limitations on Patent License. Except as expressly stated in
++Section 2, no other patent rights, express or implied, are granted by
++Apple herein. Modifications and/or Larger Works may require additional
++patent licenses from Apple which Apple may grant in its sole
++discretion.
++
++6. Additional Terms. You may choose to offer, and to charge a fee for,
++warranty, support, indemnity or liability obligations and/or other
++rights consistent with the scope of the license granted herein
++("Additional Terms") to one or more recipients of Covered Code.
++However, You may do so only on Your own behalf and as Your sole
++responsibility, and not on behalf of Apple or any Contributor. You
++must obtain the recipient's agreement that any such Additional Terms
++are offered by You alone, and You hereby agree to indemnify, defend
++and hold Apple and every Contributor harmless for any liability
++incurred by or claims asserted against Apple or such Contributor by
++reason of any such Additional Terms.
++
++7. Versions of the License. Apple may publish revised and/or new
++versions of this License from time to time. Each version will be given
++a distinguishing version number. Once Original Code has been published
++under a particular version of this License, You may continue to use it
++under the terms of that version. You may also choose to use such
++Original Code under the terms of any subsequent version of this
++License published by Apple. No one other than Apple has the right to
++modify the terms applicable to Covered Code created under this
++License.
++
++8. NO WARRANTY OR SUPPORT. The Covered Code may contain in whole or in
++part pre-release, untested, or not fully tested works. The Covered
++Code may contain errors that could cause failures or loss of data, and
++may be incomplete or contain inaccuracies. You expressly acknowledge
++and agree that use of the Covered Code, or any portion thereof, is at
++Your sole and entire risk. THE COVERED CODE IS PROVIDED "AS IS" AND
++WITHOUT WARRANTY, UPGRADES OR SUPPORT OF ANY KIND AND APPLE AND
++APPLE'S LICENSOR(S) (COLLECTIVELY REFERRED TO AS "APPLE" FOR THE
++PURPOSES OF SECTIONS 8 AND 9) AND ALL CONTRIBUTORS EXPRESSLY DISCLAIM
++ALL WARRANTIES AND/OR CONDITIONS, EXPRESS OR IMPLIED, INCLUDING, BUT
++NOT LIMITED TO, THE IMPLIED WARRANTIES AND/OR CONDITIONS OF
++MERCHANTABILITY, OF SATISFACTORY QUALITY, OF FITNESS FOR A PARTICULAR
++PURPOSE, OF ACCURACY, OF QUIET ENJOYMENT, AND NONINFRINGEMENT OF THIRD
++PARTY RIGHTS. APPLE AND EACH CONTRIBUTOR DOES NOT WARRANT AGAINST
++INTERFERENCE WITH YOUR ENJOYMENT OF THE COVERED CODE, THAT THE
++FUNCTIONS CONTAINED IN THE COVERED CODE WILL MEET YOUR REQUIREMENTS,
++THAT THE OPERATION OF THE COVERED CODE WILL BE UNINTERRUPTED OR
++ERROR-FREE, OR THAT DEFECTS IN THE COVERED CODE WILL BE CORRECTED. NO
++ORAL OR WRITTEN INFORMATION OR ADVICE GIVEN BY APPLE, AN APPLE
++AUTHORIZED REPRESENTATIVE OR ANY CONTRIBUTOR SHALL CREATE A WARRANTY.
++You acknowledge that the Covered Code is not intended for use in the
++operation of nuclear facilities, aircraft navigation, communication
++systems, or air traffic control machines in which case the failure of
++the Covered Code could lead to death, personal injury, or severe
++physical or environmental damage.
++
++9. LIMITATION OF LIABILITY. TO THE EXTENT NOT PROHIBITED BY LAW, IN NO
++EVENT SHALL APPLE OR ANY CONTRIBUTOR BE LIABLE FOR ANY INCIDENTAL,
++SPECIAL, INDIRECT OR CONSEQUENTIAL DAMAGES ARISING OUT OF OR RELATING
++TO THIS LICENSE OR YOUR USE OR INABILITY TO USE THE COVERED CODE, OR
++ANY PORTION THEREOF, WHETHER UNDER A THEORY OF CONTRACT, WARRANTY,
++TORT (INCLUDING NEGLIGENCE), PRODUCTS LIABILITY OR OTHERWISE, EVEN IF
++APPLE OR SUCH CONTRIBUTOR HAS BEEN ADVISED OF THE POSSIBILITY OF SUCH
++DAMAGES AND NOTWITHSTANDING THE FAILURE OF ESSENTIAL PURPOSE OF ANY
++REMEDY. SOME JURISDICTIONS DO NOT ALLOW THE LIMITATION OF LIABILITY OF
++INCIDENTAL OR CONSEQUENTIAL DAMAGES, SO THIS LIMITATION MAY NOT APPLY
++TO YOU. In no event shall Apple's total liability to You for all
++damages (other than as may be required by applicable law) under this
++License exceed the amount of fifty dollars ($50.00).
++
++10. Trademarks. This License does not grant any rights to use the
++trademarks or trade names "Apple", "Apple Computer", "Mac", "Mac OS",
++"QuickTime", "QuickTime Streaming Server" or any other trademarks,
++service marks, logos or trade names belonging to Apple (collectively
++"Apple Marks") or to any trademark, service mark, logo or trade name
++belonging to any Contributor. You agree not to use any Apple Marks in
++or as part of the name of products derived from the Original Code or
++to endorse or promote products derived from the Original Code other
++than as expressly permitted by and in strict compliance at all times
++with Apple's third party trademark usage guidelines which are posted
++at http://www.apple.com/legal/guidelinesfor3rdparties.html.
++
++11. Ownership. Subject to the licenses granted under this License,
++each Contributor retains all rights, title and interest in and to any
++Modifications made by such Contributor. Apple retains all rights,
++title and interest in and to the Original Code and any Modifications
++made by or on behalf of Apple ("Apple Modifications"), and such Apple
++Modifications will not be automatically subject to this License. Apple
++may, at its sole discretion, choose to license such Apple
++Modifications under this License, or on different terms from those
++contained in this License or may choose not to license them at all.
++
++12. Termination.
++
++12.1 Termination. This License and the rights granted hereunder will
++terminate:
++
++(a) automatically without notice from Apple if You fail to comply with
++any term(s) of this License and fail to cure such breach within 30
++days of becoming aware of such breach;
++
++(b) immediately in the event of the circumstances described in Section
++13.5(b); or
++
++(c) automatically without notice from Apple if You, at any time during
++the term of this License, commence an action for patent infringement
++against Apple; provided that Apple did not first commence
++an action for patent infringement against You in that instance.
++
++12.2 Effect of Termination. Upon termination, You agree to immediately
++stop any further use, reproduction, modification, sublicensing and
++distribution of the Covered Code. All sublicenses to the Covered Code
++which have been properly granted prior to termination shall survive
++any termination of this License. Provisions which, by their nature,
++should remain in effect beyond the termination of this License shall
++survive, including but not limited to Sections 3, 5, 8, 9, 10, 11,
++12.2 and 13. No party will be liable to any other for compensation,
++indemnity or damages of any sort solely as a result of terminating
++this License in accordance with its terms, and termination of this
++License will be without prejudice to any other right or remedy of
++any party.
++
++13. Miscellaneous.
++
++13.1 Government End Users. The Covered Code is a "commercial item" as
++defined in FAR 2.101. Government software and technical data rights in
++the Covered Code include only those rights customarily provided to the
++public as defined in this License. This customary commercial license
++in technical data and software is provided in accordance with FAR
++12.211 (Technical Data) and 12.212 (Computer Software) and, for
++Department of Defense purchases, DFAR 252.227-7015 (Technical Data --
++Commercial Items) and 227.7202-3 (Rights in Commercial Computer
++Software or Computer Software Documentation). Accordingly, all U.S.
++Government End Users acquire Covered Code with only those rights set
++forth herein.
++
++13.2 Relationship of Parties. This License will not be construed as
++creating an agency, partnership, joint venture or any other form of
++legal association between or among You, Apple or any Contributor, and
++You will not represent to the contrary, whether expressly, by
++implication, appearance or otherwise.
++
++13.3 Independent Development. Nothing in this License will impair
++Apple's right to acquire, license, develop, have others develop for
++it, market and/or distribute technology or products that perform the
++same or similar functions as, or otherwise compete with,
++Modifications, Larger Works, technology or products that You may
++develop, produce, market or distribute.
++
++13.4 Waiver; Construction. Failure by Apple or any Contributor to
++enforce any provision of this License will not be deemed a waiver of
++future enforcement of that or any other provision. Any law or
++regulation which provides that the language of a contract shall be
++construed against the drafter will not apply to this License.
++
++13.5 Severability. (a) If for any reason a court of competent
++jurisdiction finds any provision of this License, or portion thereof,
++to be unenforceable, that provision of the License will be enforced to
++the maximum extent permissible so as to effect the economic benefits
++and intent of the parties, and the remainder of this License will
++continue in full force and effect. (b) Notwithstanding the foregoing,
++if applicable law prohibits or restricts You from fully and/or
++specifically complying with Sections 2 and/or 3 or prevents the
++enforceability of either of those Sections, this License will
++immediately terminate and You must immediately discontinue any use of
++the Covered Code and destroy all copies of it that are in your
++possession or control.
++
++13.6 Dispute Resolution. Any litigation or other dispute resolution
++between You and Apple relating to this License shall take place in the
++Northern District of California, and You and Apple hereby consent to
++the personal jurisdiction of, and venue in, the state and federal
++courts within that District with respect to this License. The
++application of the United Nations Convention on Contracts for the
++International Sale of Goods is expressly excluded.
++
++13.7 Entire Agreement; Governing Law. This License constitutes the
++entire agreement between the parties with respect to the subject
++matter hereof. This License shall be governed by the laws of the
++United States and the State of California, except that body of
++California law concerning conflicts of law.
++
++Where You are located in the province of Quebec, Canada, the following
++clause applies: The parties hereby confirm that they have requested
++that this License and all related documents be drafted in English. Les
++parties ont exige que le present contrat et tous les documents
++connexes soient rediges en anglais.
++
++EXHIBIT A.
++
++"Portions Copyright (c) 1999-2003 Apple Computer, Inc. All Rights
++Reserved.
++
++This file contains Original Code and/or Modifications of Original Code
++as defined in and that are subject to the Apple Public Source License
++Version 2.0 (the 'License'). You may not use this file except in
++compliance with the License. Please obtain a copy of the License at
++http://www.opensource.apple.com/apsl/ and read it before using this
++file.
++
++The Original Code and all software distributed under the License are
++distributed on an 'AS IS' basis, WITHOUT WARRANTY OF ANY KIND, EITHER
++EXPRESS OR IMPLIED, AND APPLE HEREBY DISCLAIMS ALL SUCH WARRANTIES,
++INCLUDING WITHOUT LIMITATION, ANY WARRANTIES OF MERCHANTABILITY,
++FITNESS FOR A PARTICULAR PURPOSE, QUIET ENJOYMENT OR NON-INFRINGEMENT.
++Please see the License for the specific language governing rights and
++limitations under the License."
+diff --git a/package/thermal/MIT b/package/thermal/MIT
+new file mode 100644
+index 0000000..ce09146
+--- /dev/null
++++ b/package/thermal/MIT
+@@ -0,0 +1,30 @@
++Valid-License-Identifier: MIT
++SPDX-URL: https://spdx.org/licenses/MIT.html
++Usage-Guide:
++  The licence of what this repository adds anew: the tools, the tests, the device packages' format,
++  the documentation, and the files that say so (NOTICE.md has the whole list). To use it, put the
++  following SPDX tag/value pair into a comment at the top of the file:
++    SPDX-License-Identifier: MIT
++License-Text:
++
++MIT License
++
++Copyright (c) 2026 the iPadOS-nabu contributors
++
++Permission is hereby granted, free of charge, to any person obtaining a copy
++of this software and associated documentation files (the "Software"), to deal
++in the Software without restriction, including without limitation the rights
++to use, copy, modify, merge, publish, distribute, sublicense, and/or sell
++copies of the Software, and to permit persons to whom the Software is
++furnished to do so, subject to the following conditions:
++
++The above copyright notice and this permission notice shall be included in all
++copies or substantial portions of the Software.
++
++THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND, EXPRESS OR
++IMPLIED, INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF MERCHANTABILITY,
++FITNESS FOR A PARTICULAR PURPOSE AND NONINFRINGEMENT. IN NO EVENT SHALL THE
++AUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY CLAIM, DAMAGES OR OTHER
++LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM,
++OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
++SOFTWARE.
+diff --git a/package/thermal/NabuThermal.h b/package/thermal/NabuThermal.h
+new file mode 100644
+index 0000000..e234944
+--- /dev/null
++++ b/package/thermal/NabuThermal.h
+@@ -0,0 +1,76 @@
++// SPDX-License-Identifier: APSL-2.0
++// Nabu adaptation of HakiOS drivers/board/thermal.c, 2026-12-31.
++// See README.md for upstream revision, changes and licences.
++#pragma once
++
++#include "thermal_core.h"
++
++namespace NabuThermal {
++
++// devices/nabu/{soc.dtsi,board.dts} in the pinned HakiOS tree.
++constexpr uint64_t kBanks[] = {0x0c263000ULL, 0x0c265000ULL};
++constexpr uint32_t kWindowBytes = 0x200;
++constexpr uint32_t kStatus = 0xa0;
++constexpr th_policy kPolicy = {830, 760, 920};
++constexpr unsigned kMaxRows = 40;
++
++struct Sample {
++    int32_t hottest = TH_NONE;
++    int sensor = -1;
++    unsigned banks = 0;
++};
++
++// Read only TSENS v2 status. A conversion can be in progress on the first read.
++inline Sample scan(const volatile uint32_t *const banks[2]) {
++    Sample sample;
++    for (unsigned c = 0; c < 2; ++c) {
++        if (!banks[c]) continue;
++        bool valid = false;
++        for (unsigned i = 0; i < 16; ++i) {
++            int32_t t = TH_NONE;
++            for (unsigned n = 0; n < 4 && t == TH_NONE; ++n)
++                t = th_tsens_tenths(banks[c][kStatus / 4 + i]);
++            if (t == TH_NONE) continue;
++            valid = true;
++            if (t > sample.hottest) {
++                sample.hottest = t;
++                sample.sensor = static_cast<int>(16 * c + i);
++            }
++        }
++        if (valid) ++sample.banks;
++    }
++    return sample;
++}
++
++// Index zero is the exact request selected by cpufreq. Lower ceilings must
++// never increase frequency, even when firmware interleaves turbo-only rows.
++struct Rows {
++    uint8_t index[kMaxRows];
++    uint32_t steps;
++
++    void build(uint32_t target, const uint32_t *khz, uint64_t turboMask,
++               uint32_t cores, uint32_t floorKhz) {
++        steps = 0;
++        index[0] = static_cast<uint8_t>(target);
++        if (!floorKhz) return; // L3 remains owned by the existing booster.
++        for (uint32_t i = target; i > 0; ) {
++            --i;
++            if (cores > 1 && (turboMask & (1ULL << i))) continue;
++            if (khz[i] < floorKhz || khz[i] >= khz[index[steps]]) continue;
++            index[++steps] = static_cast<uint8_t>(i);
++        }
++    }
++
++    uint32_t row(uint32_t step) const {
++        return index[step < steps ? step : steps];
++    }
++};
++
++inline uint32_t nextStep(uint32_t step, uint32_t most, const Sample &sample) {
++    // A remaining hot sensor can tighten the cap. Do not release it on a
++    // partial reading that may have lost the hottest controller.
++    if (sample.banks < 2 && sample.hottest <= kPolicy.clear) return step;
++    return th_next_step(step, most, sample.hottest, &kPolicy);
++}
++
++} // namespace NabuThermal
+diff --git a/package/thermal/README.md b/package/thermal/README.md
+new file mode 100644
+index 0000000..fbb7e14
+--- /dev/null
++++ b/package/thermal/README.md
+@@ -0,0 +1,46 @@
++# SM8150 thermal monitor for nabu
++
++The macOS 27.3 profile sets `nabu-thermal=1`. Mode 0 disables sampling, 1
++only logs TSENS, and 2 limits the existing `cpufreq` requests. Without
++`cpufreq` no OSM domains are mapped and no panel cap is requested. This
++driver does not control regulators, charging, GPU clocks or shutdown.
++
++The legacy display late probe starts the CPU driver. It samples two read-only
++TSENS v2 banks once per second. The hottest valid reading is reported in
++tenths of a degree Celsius. Sensor IDs are bank × 16 + channel. A missing
++sample gives sensor -1 and temperature -2730. The log includes both the
++initial vote and the scheduled re-vote. Validate both banks before trying
++active limiting on hardware.
++
++At 83 °C the ceiling drops one usable row per sample. At 92 °C it reaches
++the floor immediately. At or below 76 °C with both banks reporting, the
++ceiling recovers one row per sample. The three floors are 1000, 1100 and
++1100 MHz, rounded up to available rows without exceeding the original
++request. Intermediate single-core turbo rows are skipped on multi-core
++domains. L3 keeps its original request. The KTZ8866 cap decreases from
++100% to 60% of the maximum raw brightness value. The work loop preserves
++the user's desired value, including zero. Actual brightness and frequency
++still require measurements.
++
++Run the host model from the device repository on Linux with GCC.
++
++```sh
++set -eu
++out=$(mktemp -d)
++trap 'rm -f "$out/test" && rmdir "$out"' EXIT
++g++ -std=c++17 -O1 -g -Wall -Wextra -Werror -fsanitize=address,undefined \
++    -fno-sanitize-recover=all -no-pie package/thermal/test.cpp -o "$out/test"
++for n in 0 1 2 3 4 5; do "$out/test" "$n"; done
++```
++
++## Sources and licences
++
++Imported on 2026-12-31 from [HakiOS 27.2](https://github.com/hxfuxyy/iPadOS-nabu/tree/605a4b482ce32ae9aeb99ce064e20d46ee93a6eb).
++`thermal_core.h` is the unmodified `drivers/board/thermal_core.h`.
++`NabuThermal.h` adapts the TSENS scan and row selection from
++`drivers/board/thermal.c` to IOKit mappings and the existing nabu CPU
++driver. Both are covered by the [Apple Public Source License 2.0](APSL-2.0).
++The board constants follow `devices/nabu/board.dts` and `soc.dtsi`
++([MIT](MIT), copyright 2026 the iPadOS-nabu contributors). That revision's
++board values differ from its older thermal guide. No HakiOS loader, sysctl
++tree, low-power hooks or firmware are imported.
+diff --git a/package/thermal/test.cpp b/package/thermal/test.cpp
+new file mode 100644
+index 0000000..fabad47
+--- /dev/null
++++ b/package/thermal/test.cpp
+@@ -0,0 +1,165 @@
++// SPDX-License-Identifier: BSD-2-Clause-Patent
++// Host exercise of the actual boost and thermal callback using fake IOKit
++// maps, manual deadlines and one fresh process per boot configuration.
++#include <cassert>
++#include <cstdio>
++#include <cstdlib>
++#include <cstring>
++#include <stdint.h>
++
++static uint32_t osm[4][0x1400 / 4], tsens[2][0x200 / 4];
++static unsigned mode, boost, mapped, cap = 1000, capCalls;
++static bool failTimer;
++static uint64_t delay;
++using thread_call_param_t = void *;
++using thread_call_t = void (*)(void *, void *);
++static thread_call_t pending;
++constexpr int kIOMapAnywhere = 1, kIOMapInhibitCache = 2;
++constexpr int THREAD_CALL_PRIORITY_KERNEL = 1, THREAD_CALL_OPTIONS_ONCE = 1;
++constexpr uint32_t NSEC_PER_SEC = 1000000000;
++
++struct IOMemoryMap {
++    uint32_t *words;
++    uint32_t *getVirtualAddress() { return words; }
++    void release() {}
++};
++
++struct IODeviceMemory {
++    IOMemoryMap view;
++    static IODeviceMemory *withRange(uint64_t base, uint32_t size) {
++        static IODeviceMemory devices[6];
++        const uint64_t bases[] = {0x18321000, 0x18323000, 0x18325800, 0x18327800, 0xc263000, 0xc265000};
++        for (unsigned i = 0; i < 6; ++i) {
++            if (base != bases[i]) continue;
++            assert(size == (i < 4 ? sizeof osm[0] : sizeof tsens[0]));
++            mapped |= 1u << i;
++            devices[i].view.words = i < 4 ? osm[i] : tsens[i - 4];
++            return &devices[i];
++        }
++        std::abort();
++    }
++    IOMemoryMap *map(int) { return &view; }
++    void release() {}
++};
++
++static void IOLog(const char *, ...) {}
++static void IODelay(unsigned) {}
++static bool PE_parse_boot_argn(const char *name, unsigned *out, size_t size) {
++    assert(size == sizeof(*out));
++    if (!std::strcmp(name, "cpufreq")) *out = boost;
++    else if (!std::strcmp(name, "nabu-thermal")) *out = mode;
++    else std::abort();
++    return true;
++}
++static thread_call_t thread_call_allocate_with_options(thread_call_t fn, void *, int, int options) {
++    assert(options == THREAD_CALL_OPTIONS_ONCE);
++    return failTimer ? nullptr : fn;
++}
++static void thread_call_free(thread_call_t) {}
++static void clock_interval_to_deadline(unsigned seconds, unsigned scale, uint64_t *deadline) {
++    assert(scale == NSEC_PER_SEC);
++    *deadline = seconds;
++}
++static void thread_call_enter_delayed(thread_call_t fn, uint64_t deadline) {
++    assert(!pending && fn);
++    pending = fn;
++    delay = deadline;
++}
++extern "C" void nabu_backlight_cap(uint32_t value) {
++    assert(value >= 600 && value <= 1000);
++    cap = value;
++    ++capCalls;
++}
++
++#define NABU_THERMAL_HOST_TEST
++#include "../NabuCpuFreq.cpp"
++
++static void tick() {
++    assert(pending && delay == (mode == 0 ? 10 : 1));
++    const auto fn = pending;
++    pending = nullptr;
++    fn(nullptr, nullptr);
++}
++
++static uint32_t status(int t) { return TSENS_VALID | (static_cast<unsigned>(t) & 4095); }
++static uint32_t &sensor(unsigned c, unsigned i) { return tsens[c][0xa0 / 4 + i]; }
++static uint32_t &vote(unsigned d, unsigned core = 0) { return osm[d][0x920 / 4 + core]; }
++
++int main(int argc, char **argv) {
++    assert(argc == 2);
++    const int scenario = std::atoi(argv[1]);
++    assert(th_tsens_tenths(920) == TH_NONE);
++    assert(th_tsens_tenths(status(-401)) == TH_NONE);
++    assert(th_tsens_tenths(status(-400)) == -400);
++    assert(th_tsens_tenths(status(1500)) == 1500);
++    assert(th_tsens_tenths(status(1501)) == TH_NONE);
++    NabuThermal::Rows full = {};
++    uint32_t khz[40];
++    for (unsigned i = 0; i < 40; ++i) khz[i] = 1000000 + i * 19200;
++    full.build(39, khz, 0, 4, 1000000);
++    assert(full.steps == 39 && full.row(39) == 0 && full.row(40) == 0);
++    full.build(0, khz, 0, 1, 1100000);
++    assert(!full.steps && full.row(100) == 0);
++
++    mode = scenario == 0 ? 0 : scenario == 1 ? 1 : 2;
++    boost = scenario == 3 ? 0 : scenario == 5 ? 2 : 3;
++    failTimer = scenario == 4;
++    for (unsigned d = 0; d < 4; ++d) {
++        osm[d][0] = d != 2; // Gold disabled by firmware.
++        osm[d][0xbc / 4] = 1;
++        const unsigned multipliers[] = {30, 53, 60, 68, 72, 80, 80};
++        for (unsigned i = 0; i < 7; ++i) {
++            const unsigned cores = d == 3 || i == 3 || i >= 5 ? 1 : 4;
++            osm[d][(0x110 + 32 * i) / 4] = (1u << 30) | (cores << 16) | multipliers[i];
++        }
++    }
++    sensor(0, 1) = status(480);
++    sensor(1, 15) = status(920);
++    sensor(0, 2) = status(1501);
++    nabu_cpufreq_start();
++    nabu_cpufreq_start(); // An additional probe must not schedule a second call.
++    assert(vote(2) == 0);
++    if (failTimer) {
++        assert(!mapped && !pending && !capCalls);
++    } else if (!boost) {
++        tick();
++        assert(mapped == 0x30 && !capCalls && vote(1) == 0);
++    } else if (mode < 2) {
++        assert(mapped == (mode ? 0x3f : 0x0f));
++        assert(vote(1) == 5 && !capCalls);
++        vote(1) = 0;
++        for (unsigned n = 0; n < (mode ? 10u : 1u); ++n) tick();
++        assert(vote(1) == 5 && !capCalls && (pending != nullptr) == (mode != 0));
++    } else {
++        const auto sample = NabuThermal::scan(gTsens);
++        assert(sample.banks == 2 && sample.hottest == 920 && sample.sensor == 31);
++        assert(vote(0) == 5 && vote(1) == 1 && vote(1, 3) == 1 && vote(3) == 2 && cap == 600);
++        assert(vote(1, 4) == 0 && vote(3, 1) == 0);
++        sensor(1, 15) = 0; // Missing controller must prevent an early release.
++        tick();
++        assert(vote(1) == 1 && cap == 600);
++        sensor(0, 1) = 0;
++        tick();
++        assert(vote(1) == 1 && capCalls == 1);
++        sensor(0, 1) = status(480);
++        sensor(1, 15) = status(829);
++        for (unsigned n = 2; n < 9; ++n) tick();
++        vote(1) = 5;
++        tick(); // The original +10 s boost must reapply the hot cap.
++        assert(vote(1) == 1 && cap == 600 && gTicks == 10);
++        sensor(1, 15) = status(760);
++        tick();
++        assert(vote(3) == 3 && cap > 600 && cap < 1000);
++        tick();
++        assert(vote(1) == (boost == 2 ? 2u : 4u)); // Skip Silver turbo-only row 3.
++        tick();
++        assert(vote(1) == (boost == 2 ? 4u : 5u) && vote(3) == 5 && cap == 1000);
++        sensor(1, 15) = status(830);
++        tick();
++        assert(gStep == 1 && cap < 1000);
++        sensor(1, 15) = status(761);
++        tick();
++        assert(gStep == 1 && vote(2) == 0);
++    }
++    std::printf("PASS thermal=%u cpufreq=%u timer=%s\n", mode, boost, failTimer ? "unavailable" : "ok");
++}
+diff --git a/package/thermal/thermal_core.h b/package/thermal/thermal_core.h
+new file mode 100644
+index 0000000..1cb3afc
+--- /dev/null
++++ b/package/thermal/thermal_core.h
+@@ -0,0 +1,113 @@
++/*
++ * The arithmetic of the thermal limiter (bsd/dev/board/thermal.c), apart from any hardware: what a
++ * sensor's word says, how hot the phone is, how far to hold the processors back. Integers only, no
++ * state; compiled by the host tests too (workbench/thermal_test.c).
++ *
++ * Temperatures are in tenths of a degree Celsius throughout.
++ */
++#ifndef _HAKIOS_THERMAL_CORE_H
++#define _HAKIOS_THERMAL_CORE_H
++
++#include <stdbool.h>
++#include <stdint.h>
++
++#ifdef HAKIOS_MMIO_TEST
++uint32_t hakios_thermal_step(uint32_t *of) __attribute__((weak));
++bool hakios_cpufreq_thermal_range(unsigned domain, uint32_t *top, uint32_t *floor) __attribute__((weak));
++#else
++uint32_t hakios_thermal_step(uint32_t *of);
++bool hakios_cpufreq_thermal_range(unsigned domain, uint32_t *top, uint32_t *floor);
++#endif
++
++#define TH_NONE                 (-2730)
++#define TH_PLAUSIBLE_LOW        (-400)
++#define TH_PLAUSIBLE_HIGH       1500
++
++/*
++ * A Qualcomm TSENS (v2) sensor's status word: the last reading in its low 12 bits, signed, in tenths of a
++ * degree, and bit 21 when there is one (Linux's tsens-v2.c). TH_NONE when there is none or it cannot be
++ * true (a sensor not wired up reads -273 or nonsense).
++ */
++#define TSENS_VALID             (1u << 21)
++
++static inline int32_t
++th_tsens_tenths(uint32_t status)
++{
++	int32_t tenths;
++
++	if (!(status & TSENS_VALID)) {
++		return TH_NONE;
++	}
++	tenths = (int32_t)(status << 20) >> 20;
++	return tenths < TH_PLAUSIBLE_LOW || tenths > TH_PLAUSIBLE_HIGH ? TH_NONE : tenths;
++}
++
++/* the hottest of `n` readings (TH_NONE if none of them is one) */
++static inline int32_t
++th_hottest(const int32_t *tenths, unsigned n)
++{
++	int32_t hottest = TH_NONE;
++
++	for (unsigned i = 0; i < n; i++) {
++		if (tenths[i] != TH_NONE && tenths[i] > hottest) {
++			hottest = tenths[i];
++		}
++	}
++	return hottest;
++}
++
++/*
++ * How far the processors are held back: 0 not at all, each step one row of every group's frequency
++ * table lower, up to `most`. Above `trip` a step more each look; at or below `clear` a step less; in
++ * between it stays (so it does not go up and down around one temperature); at `critical` all the way at
++ * once. With no valid reading the step stays where it is.
++ */
++struct th_policy {
++	int32_t trip, clear, critical;
++};
++
++static inline uint32_t
++th_next_step(uint32_t step, uint32_t most, int32_t hottest, const struct th_policy *p)
++{
++	if (hottest == TH_NONE) {
++		return step;
++	}
++	if (hottest >= p->critical) {
++		return most;
++	}
++	if (hottest >= p->trip) {
++		return step < most ? step + 1 : most;
++	}
++	if (hottest <= p->clear && step > 0) {
++		return step - 1;
++	}
++	return step > most ? most : step;
++}
++
++/* a group's row at `step`: its top row, so many lower, never below its floor */
++static inline uint32_t
++th_row(uint32_t top, uint32_t floor, uint32_t step)
++{
++	if (floor > top) {
++		floor = top;
++	}
++	return top - floor < step ? floor : top - step;
++}
++
++/*
++ * The panel's light is heat too (an AMOLED at full white draws more than a core): the most the backlight
++ * may show at `step` of `most`, 1000 when not held back, down to `lowest` when held back all the way.
++ */
++static inline uint32_t
++th_backlight_cap(uint32_t step, uint32_t most, uint32_t lowest)
++{
++	if (step == 0 || most == 0) {
++		return 1000;
++	}
++	if (step >= most) {
++		return lowest;
++	}
++	return 1000 - (1000 - lowest) * step / most;
++}
++
++#endif
+diff --git a/porting.toml b/porting.toml
+index 87c6f73..bd73c9f 100644
+--- a/porting.toml
++++ b/porting.toml
+@@ -21,7 +21,7 @@ paths = ["board.toml", "feeds.toml", "components.toml", "configs/**", "dts/**",
+ inputs = ["SM8150 board of Xiaomi Pad 5, iPad7,11 21H16 restore inputs", "UniXNU core pin 245aca1a9ec5b730b1cad80fade295800d2981f1"]
+ configuration = ["board.toml selects schema_version 2, soc_source sm8150 and os_profile ipados-17.7-21H16.", "The component list covers platform, cpu, boot, storage, display, GPU, input and board glue; kernel defconfig is nabu_ufs_gpu_metal_defconfig.", "Device patch series order is arch, soc, os, device."]
+ procedure = ["Prepare pinned upstream source, apply the device series, run the profile archives and prelink, then package the ESP payload.", "Kernel builds are dispatched to a macOS GitHub Actions runner; local steps are host-side packaging and verification."]
+-findings = ["The nabu bring-up line currently resolves through a project CI pipeline rather than ./unixnu; component pins match the recorded revisions in components.toml and feeds.toml.", "LLVM for Darwin ARM64 treats ';' as an asm comment marker, so multi-instruction one-line inline assembly silently drops instructions; this class of defect blocked SGI delivery until fixed.", "Selected components use canonical upstream catalog ids (ShengUfs, RamBlock, VirtioMmioBlock, XnuPrelink, AppleKeyStoreState) after the upstream Native* repository renames; feeds.toml pins every selected component to the proven commits.", "Self-referential revisions in components.toml and this record point at the first public commit 12a07055; feeds.toml tracks the SoC repository at f363dcda."]
++findings = ["The nabu bring-up line currently resolves through a project CI pipeline rather than ./unixnu; component pins match the recorded revisions in components.toml and feeds.toml.", "LLVM for Darwin ARM64 treats ';' as an asm comment marker, so multi-instruction one-line inline assembly silently drops instructions; this class of defect blocked SGI delivery until fixed.", "Selected components use canonical upstream catalog ids (ShengUfs, RamBlock, VirtioMmioBlock, XnuPrelink, AppleKeyStoreState) after the upstream Native* repository renames; feeds.toml pins every selected component to the proven commits.", "Self-referential revisions in components.toml and this record point at the first public commit 12a07055; feeds.toml tracks the SoC repository at f363dcda.", "The 26C5035r override selects nabu-thermal=1 for monitoring only. The default iPadOS profile is unchanged."]
+ completion = ["All source pins resolve, every selected component maps to an area, and the recorded defconfig produces a prelinked kernel candidate."]
+ limits = ["Format 2 resolution through ./unixnu defconfig/fetch is not yet qualified; the board still builds through the project workflow."]
+ next_action = ["Resolve the device through ./unixnu defconfig and porting-record check, then record the resolving commit."]
+@@ -45,11 +45,11 @@ evidence = [{ kind = "device", reference = "https://github.com/zzweiqing/hackios
+ id = "cpu"
+ status = "device-verified"
+ components = ["ArmCpu"]
+-paths = ["platform/**", "ufs/**", "gpu/**", "usb/**", "userprobe/**", "vendor/**", "configs/**", "dts/**", "patches/**"]
++paths = ["platform/**", "ufs/**", "gpu/**", "usb/**", "userprobe/**", "vendor/**", "configs/**", "dts/**", "patches/**", "package/NabuCpuFreq.cpp"]
+ inputs = ["Eight Kryo 485 cores, MPIDR affinities 0x000-0x700", "GICv3: distributor 0x17a00000, redistributors at 0x17a60000 stride 0x20000, virtual timer INTID 19, 19.2 MHz counter"]
+ configuration = ["cpus=8 with armcpu-self-ipi=1; the ADT publishes all eight cpu nodes and the psci smc node.", "SGI delivery uses ICC_SGI1R writes after dsb ishst; the earlier SPI IPI route (intids 1008-1015) was tested and rejected."]
+ procedure = ["Build the cpu profile, boot the candidate, read back the committed NABULOG2 capture and compare per-core step/fail/IPI counters."]
+-findings = ["Inline-assembly comment semantics dropped all but the first instruction of the SGI sequence; the newline-separated form restored delivery.", "Device run 7831 shows all eight cores at step=7 fail=0 psci=0 with IPI growing past 1.3M and per-core SGI/timer counts increasing.", "A one-line asm template defect class was found in 17 sites and fixed by emitting instructions on separate lines."]
++findings = ["Inline-assembly comment semantics dropped all but the first instruction of the SGI sequence; the newline-separated form restored delivery.", "Device run 7831 shows all eight cores at step=7 fail=0 psci=0 with IPI growing past 1.3M and per-core SGI/timer counts increasing.", "A one-line asm template defect class was found in 17 sites and fixed by emitting instructions on separate lines.", "On macOS 26C5035r SM8150 OSM v1 requests and the +10 s re-vote share a serialized thread call with the optional limiter. No new device result is claimed."]
+ completion = ["ncpus=avail=topo=8, every secondary reaches its startup checkpoint and SGI IPI is delivered to all cores."]
+ limits = ["Scheduler-level CPU power management (EPSS) and idle states are not implemented."]
+ next_action = ["Re-run the SMP sample set on the next candidate to confirm IPI delivery stays healthy."]
+@@ -77,7 +77,7 @@ paths = ["ufs/**", "scripts/build-nabu-ufs*.py", "scripts/build-nabu-ram-block.p
+ inputs = ["SM8150 UFS host controller at 0x01d84000, GCC window 0x177000, SMMU 0x15000000 stream 0x300, 4096-byte blocks", "Unallocated LUN0 range LBA 2739747-18364746 after Ubuntu partition removal; OS window at LBA 2739968 and SystemOS window at LBA 4204809"]
+ configuration = ["native-ufs-root=1 with direct window boot arguments publishes the OS and SystemOS windows as block devices.", "Data volume is a volatile RAM block seeded at boot with UUID 0A5EED00-0000-4000-8000-000000000001; the SystemOS cryptex union-mounts as the cache carrier C374ACD3-75FE-4FAD-B02E-FC3C9A86DA11."]
+ procedure = ["Stage the DMG windows into the UFS range, boot with the direct window arguments, and verify root mount plus launchd execution from the committed log."]
+-findings = ["The driver publishes LUN0 as a 4K read/write block device and the original window reader performs the 512-byte unit conversion.", "System volume mount and launchd execution were captured in the committed log; the RAM Data seed lets SpringBoard reach the UI.", "Persistent on-disk Data is deliberately not in the current profile; the RAM block keeps the session volatile.", "The record uses the canonical upstream ids ShengUfs/RamBlock for the proven NativeUfs/NativeRamBlock pins; VerifiedRoot closes the ShengUfs dependency set at 2854c61f."]
++findings = ["The driver publishes LUN0 as a 4K read/write block device and the original window reader performs the 512-byte unit conversion.", "System volume mount and launchd execution were captured in the committed log; the RAM Data seed lets SpringBoard reach the UI.", "Persistent on-disk Data is deliberately not in the current profile; the RAM block keeps the session volatile.", "The record uses the canonical upstream ids ShengUfs/RamBlock for the proven NativeUfs/NativeRamBlock pins; VerifiedRoot closes the ShengUfs dependency set at 2854c61f.", "The macOS 26C5035r UFS adapter expects a single macos GPT partition. The separate HakiOS volumes have different names and are not install targets for this profile."]
+ completion = ["Root mounts, launchd starts, and the Data seed behaves correctly for the boot session."]
+ limits = ["No persistent Data writes yet; media writes outside the window are not implemented.", "UFS error recovery, multiple LUNs and power collapse remain unverified."]
+ next_action = ["Add a bounded persistent Data region in the unallocated range once the current windows stay stable."]
+@@ -87,11 +87,11 @@ evidence = [{ kind = "device", reference = "https://github.com/zzweiqing/hackios
+ id = "display"
+ status = "device-verified"
+ components = ["GopFramebuffer", "NabuPlatform", "device"]
+-paths = ["platform/NabuGpuScanoutHandoff.h", "platform/NabuGpuScanoutWire.h", "platform/NabuScanoutSourceCache.h", "platform/NabuLegacy*", "dts/**"]
++paths = ["platform/NabuGpuScanoutHandoff.h", "platform/NabuGpuScanoutWire.h", "platform/NabuScanoutSourceCache.h", "platform/NabuLegacy*", "dts/**", "package/NabuBacklight.cpp"]
+ inputs = ["Stock UEFI GOP framebuffer 1600x2560 32bpp at 0x9c000000, rowBytes 6400", "A640 scanout path imports GOP frames and blits to panel"]
+ configuration = ["Native legacy display presents the framebuffer; the scanout handoff moves offered frames through up to eight fixed source-map slots with CPU fallback preserved.", "Boot progress and early console use the GOP path; panic_screen stays off."]
+ procedure = ["Boot the candidate, count offered/done/fallback scanout frames and GPU command buffer completions in the committed capture."]
+-findings = ["The board reached interactive SpringBoard UI in run 9048: 184 swaps accepted, 184 frames retired, scanout offered=done=1349, GPU command buffers 2752/2752.", "Runs 2550 and 10090 stall after five produced frames while the GPU reports 10/10 buffers done; a completion-wait coupling defect in the fixed frontend is patched and packaged but not yet installed.", "CPU copy and GPU blit both worked; the GPU path replaced CPU scanout copies after the handoff proof."]
++findings = ["The board reached interactive SpringBoard UI in run 9048: 184 swaps accepted, 184 frames retired, scanout offered=done=1349, GPU command buffers 2752/2752.", "Runs 2550 and 10090 stall after five produced frames while the GPU reports 10/10 buffers done; a completion-wait coupling defect in the fixed frontend is patched and packaged but not yet installed.", "CPU copy and GPU blit both worked; the GPU path replaced CPU scanout copies after the handoff proof.", "On macOS 26C5035r the KTZ8866 work loop applies a thermal ceiling after logical fading. A cap event must not turn a dark panel on. Device evidence here is for 21H16 only."]
+ completion = ["Frames are produced, retired and visible; the scanout path accepts userland presentation end to end."]
+ limits = ["An intermittent bounded stall after the first frames is unresolved; backlight control and native DPU scanout are absent.", "Reported frame rates are scanout completion rates between committed samples, not panel FPS."]
+ next_action = ["Install the packaged completion-wait fix candidate and check scanout completion past the five-frame point."]
+@@ -155,17 +155,17 @@ evidence = []
+ 
+ [[area]]
+ id = "power"
+-status = "planned"
+-components = []
+-paths = ["platform/NabuBootPMGR.cpp", "platform/NabuWatchdog.cpp", "dts/**"]
+-inputs = ["SM8150 PMIC, RPMh and regulator tree; EPSS frequency LUTs; battery fuel gauge"]
+-configuration = ["A PMGR stub and watchdog counter exist in the platform package; no power states or DVFS are enabled."]
+-procedure = ["Inventory regulator, clock and EPSS resources; implement CPU DVFS and device power states in that order."]
+-findings = ["The board boots without power management; the watchdog hook is a counter only and hardware reset relies on Recovery entry."]
+-completion = ["CPU frequency policy, device idle states and battery reporting work."]
+-limits = ["Only stub services exist; no regulator or EPSS implementation."]
+-next_action = ["Inventory RPMh and PMIC resources from the device firmware tree."]
+-evidence = []
++status = "implemented"
++components = ["device"]
++paths = ["platform/NabuBootPMGR.cpp", "platform/NabuWatchdog.cpp", "dts/**", "package/NabuCpuFreq.cpp", "package/NabuBacklight.cpp", "package/thermal/**"]
++inputs = ["macOS 27.3 26C5035r, SM8150 TSENS v2 at 0x0c263000 and 0x0c265000, three CPU OSM tables and KTZ8866"]
++configuration = ["nabu-thermal=0 off, 1 monitor (profile default), 2 limit existing cpufreq requests and panel. HakiOS nabu trip/clear/critical in tenths of a degree are 830/760/920."]
++procedure = ["Run the six sanitized host scenarios in package/thermal/README.md. Build nabu_macos_4k_defconfig with --os macos-27. Check both banks in monitor mode before active trials."]
++findings = ["The existing booster reissues votes at +10 s. A single writer samples before both startup and delayed requests. Missing banks prevent cooldown. The panel work loop keeps logical brightness separate from the thermal ceiling."]
++completion = ["Both banks report plausible temperatures on the tablet. CPU requests stay limited across re-vote and panel brightness recovers to the current requested value after cooldown."]
++limits = ["Source integration only for macOS. No device proof of the readings, clocks, physical brightness, charging or suspend. The 21H16 record does not establish macOS power management."]
++next_action = ["Collect monitor-only logs with sensor IDs and compare the board temperatures before trying nabu-thermal=2."]
++evidence = [{ kind = "source", reference = "package/thermal/NabuThermal.h", result = "Read-only TSENS scan, bounded OSM row selection and hysteresis." }, { kind = "source", reference = "package/thermal/test.cpp", result = "Host model exercises the CPU callback, deadlines and panel cap requests using simulated registers." }]
+ 
+ [[area]]
+ id = "packaging"
+@@ -175,7 +175,7 @@ paths = ["scripts/**", "source-ci/**", "tools/**", "device_bringup/**", "docs/**
+ inputs = ["j171ap 21H16 kernelcache 2c395d03, DeviceTree.j171ap.im4p 1d5ce5ee, OS and SystemOS trust caches", "Prelink slide -0x1360000, early security init com.apple.driver.AppleMobileFileIntegrity=0xfffffff005b70ae0", "User-produced ipsw-21h16-small.zip (source-ci/prepare_ipsw_input.py), owner policies and the display reference; see docs/BUILD-INPUTS.zh-CN.md"]
+ configuration = ["Compact loader keeps the original __TEXT layout; prelink roots close APFS, AMFI, sandbox, IOSurface, IOMobileGraphicsFamily, IOHID and IOGPUFamily.", "The ESP payload is Payloads/<entry>.macho + .adt + .trustcache + initrd under the TOML menu; ESP files UniXNU.efi and DarwinBoot.efi are preserved during candidate installs.", "source-ci/nabu-build.sh mirrors the proven CI flow (baseline board rewrite, prepare_source.py, unixnu defconfig+build, collect_outputs); scripts/package.sh emits the ESP payload via unixnu payload on the resolved tree."]
+ procedure = ["Stage the baseline board with source-ci/nabu-build.sh, assemble and patch the pinned upstream with source-ci/prepare_source.py, then ./unixnu defconfig + build kernel inside the resolved tree.", "Package the ESP file set with scripts/package.sh (official path) or the host packagers under device_bringup/xnu_stage (per-profile proven packagers), then install under a verified rollback receipt."]
+-findings = ["Install replaces only the kernel file and menu text under transaction receipts; the ESP is unmounted and backups close before reboot.", "The packaged artifact is a ~101 MiB Mach-O; memory-budget checks bound kernel, ADT, trust and initrd inside the loader window.", "feeds.toml pins the full selected component set to the proven submodule commits so ./unixnu fetch resolves the recorded sources; nabu-only components remain declared in components.toml pending upstream registration."]
++findings = ["Install replaces only the kernel file and menu text under transaction receipts; the ESP is unmounted and backups close before reboot.", "The packaged artifact is a ~101 MiB Mach-O; memory-budget checks bound kernel, ADT, trust and initrd inside the loader window.", "feeds.toml pins the full selected component set to the proven submodule commits so ./unixnu fetch resolves the recorded sources; nabu-only components remain declared in components.toml pending upstream registration.", "The macOS 26C5035r CPU driver, including the TSENS monitor, builds in the legacy display archive. The panel work loop builds in libNabuPeripherals."]
+ completion = ["A clean checkout produces identical kernel and package outputs; hardware boots the packaged payload."]
+ limits = ["The packaging pipeline is project-specific; migration to the shared package action is pending.", "Owner trust-cache signing flow is not part of the public path."]
+ next_action = ["Wire scripts/package.sh to produce the ESP payload from a clean checkout under the package action."]

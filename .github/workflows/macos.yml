@@ -59,6 +59,10 @@ on:
         description: Data seed URL (optional; masked in the logs)
         required: false
         default: ""
+      init_data:
+        description: Create a new Data seed and bind it to a rebuilt kernel for a first installation
+        type: boolean
+        default: false
       grow_gib:
         description: Grow the Data seed to this many GiB (optional)
         required: false
@@ -145,6 +149,16 @@ jobs:
         with:
           python-version: "3.13"
 
+      - name: Prepare private nabu source and verify A640 firmware
+        if: github.event.repository.private && inputs.defconfig == 'nabu_macos_4k_defconfig'
+        run: |
+          test "$(git -C device rev-parse HEAD)" = fcddb436868739bb8b5be1c4d108dc25db4e0152
+          git -C device apply "$PWD/patches/nabu-thermal-27.patch"
+          python3 scripts/porting-record.py check --device device
+          python3 scripts/stage-nabu-a640.py device --fetch
+          clang++ -std=c++17 -Wall -Wextra -Werror device/package/thermal/test.cpp -o "$RUNNER_TEMP/thermal-test"
+          for n in 0 1 2 3 4 5; do "$RUNNER_TEMP/thermal-test" "$n"; done
+
       - name: Install host tools
         env:
           STEPS: ${{ inputs.steps }}
@@ -201,6 +215,7 @@ jobs:
       - name: Check the inputs
         id: check
         env:
+          INIT_DATA: ${{ inputs.init_data }}
           HAS_CHIP_ID: ${{ secrets.UNIXNU_UNIQUE_CHIP_ID != '' || inputs.unique_chip_id != '' }}
           CI_TEST_SEED: ${{ inputs.ci_test_seed }}
           OWNER_TRUST_CACHE: ${{ inputs.owner_trust_cache }}
@@ -225,6 +240,9 @@ jobs:
           if [ -n "$data_seed_url" ]; then echo "::add-mask::$data_seed_url"; fi
           fail() { echo "::error::$1"; exit 1; }
           [ -f device/board.toml ] || fail "the device repository has no board.toml"
+          if [ "$INIT_DATA" = true ] && { [ -n "$data_seed_url" ] || [[ "$STEPS" != *payload* ]]; }; then
+            fail "init_data requires payload and cannot replace an existing seed"
+          fi
           [ -f "device/configs/$DEFCONFIG" ] || fail "device/configs/$DEFCONFIG not found: $(cd device/configs 2>/dev/null && printf '%s ' *_defconfig)"
           [ -d "$DEVELOPER_DIR" ] || fail "Xcode not found at $DEVELOPER_DIR; installed: $(printf '%s ' /Applications/Xcode_*.app)"
           if [ -n "$GROW_GIB" ] && ! [[ "$GROW_GIB" =~ ^[0-9]+$ ]]; then fail "grow_gib must be a whole number of GiB"; fi
@@ -332,8 +350,8 @@ jobs:
       - name: Build UniXNU EFI package
         id: package
         if: inputs.keep_images == true
-        continue-on-error: true
         run: |
+          export PATH="$(brew --prefix llvm)/bin:$(brew --prefix lld)/bin:$PATH"
           args=()
           if [ -n "$UNIXNU_CI_OS" ]; then args+=(--os "$UNIXNU_CI_OS"); fi
           ./unixnu build package "${args[@]}"
@@ -341,7 +359,6 @@ jobs:
       - name: Build DarwinBoot EFI driver
         id: darwinboot
         if: inputs.keep_images == true
-        continue-on-error: true
         env:
           WORK: ${{ steps.check.outputs.work }}
         run: |
@@ -349,7 +366,8 @@ jobs:
           TREE="$WORK/tree"
           [ -d "$TREE" ] || TREE="$PWD/out/nabu/macos-27.3-26C5035r/nabu_macos_4k/tree"
           EDK2=$(cd "$TREE/refer/edk2" && pwd -P)
-          OUTROOT="$PWD/package"
+          OUTROOT="$WORK/package"
+          export CLANG_BIN="$WORK/toolchain/"
           mkdir -p "$OUTROOT/Build/Conf"
           export WORKSPACE="$OUTROOT"
           export PACKAGES_PATH="$PWD:$PWD/package:$PWD/drivers/DarwinBoot:$EDK2"
@@ -361,8 +379,9 @@ jobs:
             [ -f "$CONF_PATH/$f.txt" ] || cp "$EDK_TOOLS_PATH/Conf/$f.template" "$CONF_PATH/$f.txt"
           done
           [ -x "$EDK2/BaseTools/Source/C/bin/GenFw" ] || make -C "$EDK2/BaseTools/Source/C" -j"$(sysctl -n hw.ncpu)"
-          build -p "$PWD/drivers/DarwinBoot/DarwinBootPkg/DarwinBoot.dsc" -m DarwinBootPkg/Driver/DarwinBoot.inf -a AARCH64 -b DEBUG -t CLANGPDB -n "$(sysctl -n hw.ncpu)"
-          find "$OUTROOT/Build" -name DarwinBoot.efi -print
+          build -p DarwinBootPkg/DarwinBoot.dsc -m DarwinBootPkg/Driver/DarwinBoot.inf -a AARCH64 -b DEBUG -t CLANGPDB -n "$(sysctl -n hw.ncpu)"
+          test -s "$OUTROOT/build/DarwinBoot/DEBUG_CLANGPDB/AARCH64/DarwinBoot.efi"
+          python3 drivers/DarwinBoot/Test/test-kernel-parser.py "$WORK/kernel/kernel.macho"
 
       - name: Build userdata
         id: userdata
@@ -377,6 +396,9 @@ jobs:
         id: payload
         if: contains(inputs.steps, 'payload')
         env:
+          INIT_DATA: ${{ inputs.init_data }}
+          WORK: ${{ steps.check.outputs.work }}
+          GITHUB_TOKEN: ${{ github.token }}
           UNIXNU_UNIQUE_CHIP_ID: ${{ secrets.UNIXNU_UNIQUE_CHIP_ID }}
           INPUT_CHIP_ID: ${{ inputs.unique_chip_id }}
           GPU_BACKEND: ${{ inputs.gpu_backend }}
@@ -404,7 +426,28 @@ jobs:
           if [ "$SKIP_SETUP" = true ]; then args+=(--skip-setup); fi
           if [ -n "${GPU_BACKEND:-}" ]; then args+=(--gpu-backend "$GPU_BACKEND"); fi
           if [ -n "$UNIXNU_CI_OS" ]; then args+=(--os "$UNIXNU_CI_OS"); fi
-          ./unixnu build payload "${args[@]}"
+          steps=(payload)
+          if [ "$INIT_DATA" = true ]; then
+            steps=(kernel payload)
+            args+=(--init-data)
+          elif [ -f "$RUNNER_TEMP/data.dbr" ]; then
+            steps=(kernel payload)
+          fi
+          ./unixnu build "${steps[@]}" "${args[@]}"
+          python3 drivers/DarwinBoot/Test/test-kernel-parser.py "$WORK/kernel/kernel.macho"
+          if [ -s "$WORK/package/build/DarwinBoot/DEBUG_CLANGPDB/AARCH64/DarwinBoot.efi" ]; then
+            mcopy -i "$WORK/payload/payload.img" "$WORK/package/build/DarwinBoot/DEBUG_CLANGPDB/AARCH64/DarwinBoot.efi" ::/EFI/UniXNU/Payloads/
+            mcopy -i "$WORK/payload/payload.img" "$WORK/package/Build/Out/AARCH64-DEBUG/UniXNU.efi" ::/EFI/UniXNU/
+            python3 - "$WORK/payload" <<'PY'
+          import hashlib, json, pathlib, sys
+          directory = pathlib.Path(sys.argv[1])
+          report = directory / 'payload.json'
+          data = json.loads(report.read_text())
+          with (directory / 'payload.img').open('rb') as f:
+              data['payload_sha256'] = hashlib.file_digest(f, 'sha256').hexdigest()
+          report.write_text(json.dumps(data, indent=2) + '\n')
+          PY
+          fi
 
       - name: Collect the text logs
         id: logs
@@ -468,13 +511,13 @@ jobs:
             echo "| userdata | ${USERDATA:-skipped} |"
             echo "| payload | ${PAYLOAD:-skipped} |"
             echo
-            echo "This workflow only checks that the build works. It publishes text logs (7 days) and no images."
+            echo "Logs expire after 7 days. Requested images are restricted to private repositories and expire after 3 days."
             xcodebuild -version
           } >> "$GITHUB_STEP_SUMMARY"
 
       - name: Stage private build images
         id: stage
-        if: always() && inputs.keep_images == true && steps.check.outcome == 'success'
+        if: always() && github.event.repository.private && inputs.keep_images == true && steps.kernel.outcome == 'success'
         env:
           WORK: ${{ steps.check.outputs.work }}
         run: |
@@ -482,16 +525,19 @@ jobs:
           rm -rf ci-images
           mkdir -p ci-images/kernel ci-images/payload ci-images/package ci-images/darwinboot ci-images/runtime
           [ -d "$WORK/kernel" ] && cp -a "$WORK/kernel/." ci-images/kernel/
-          [ -d "$WORK/payload" ] && cp -a "$WORK/payload/." ci-images/payload/
+          if [ "${{ steps.payload.outcome }}" = success ]; then
+            cp "$WORK/payload/payload.img" "$WORK/payload/payload.json" ci-images/payload/
+          fi
           [ -d "$WORK/package/Build/Out" ] && cp -a "$WORK/package/Build/Out/." ci-images/package/
-          find package/Build -name DarwinBoot.efi -exec cp -v {} ci-images/darwinboot/ \; || true
+          driver="$WORK/package/build/DarwinBoot/DEBUG_CLANGPDB/AARCH64/DarwinBoot.efi"
+          if [ -s "$driver" ]; then cp "$driver" ci-images/darwinboot/; fi
           for f in "$WORK"/runtime/*.json "$WORK"/runtime/*.dbr; do [ -f "$f" ] && cp -a "$f" ci-images/runtime/ || true; done
           df -h .
           du -sh ci-images || true
           find ci-images -maxdepth 3 -type f | head -80
 
       - name: Upload private build images
-        if: always() && inputs.keep_images == true && steps.check.outcome == 'success'
+        if: always() && github.event.repository.private && steps.stage.outcome == 'success'
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: nabu-private-images-${{ github.run_attempt }}
