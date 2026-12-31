@@ -125,6 +125,7 @@ jobs:
       DEFCONFIG: ${{ inputs.defconfig }}
       STEPS: ${{ inputs.steps }}
       UNIXNU_CI_OS: ${{ inputs.os }}
+      NABU_DEBUG_LOG: "1"
     steps:
       - name: Check out UniXNU
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
