@@ -57,10 +57,12 @@ def resolve_gpu_backend(args, spec, environ=None):
     default = 'native' if target in ('macos27', 'ios27') else 'm2v'
     raw = getattr(args, 'gpu_backend', None) or env.get('UNIXNU_GPU_BACKEND') or spec.get('gpu_backend') or default
     backend = str(raw).strip().lower()
-    if backend not in ('native', 'm2v'):
-        raise Error(f'gpu_backend must be native or m2v, got {raw!r}')
+    if backend not in ('native', 'hackios', 'm2v'):
+        raise Error(f'gpu_backend must be native, hackios or m2v, got {raw!r}')
     if backend == 'native' and target not in ('macos27', 'ios27'):
         raise Error(f'gpu_backend = "native" requires target macos27 or ios27, got {target!r}')
+    if backend == 'hackios' and target != 'macos27':
+        raise Error(f'gpu_backend = "hackios" requires target macos27, got {target!r}')
     return backend
 
 
