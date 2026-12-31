@@ -37,8 +37,9 @@ def pad(data):
 
 def main():
     no_daemon = '--no-daemon' in sys.argv[1:]
+    hackios = '--hackios' in sys.argv[1:]
     allow_no_shader_cache = '--allow-no-shader-cache' in sys.argv[1:]
-    args = [a for a in sys.argv[1:] if a not in ('--publish', '--no-daemon', '--allow-no-shader-cache')]
+    args = [a for a in sys.argv[1:] if a not in ('--publish', '--no-daemon', '--allow-no-shader-cache', '--hackios')]
     publish = '--publish' in sys.argv[1:]
     wallpaper = None
     floating = None
@@ -98,7 +99,7 @@ def main():
         files.append((f'{prefix}/NativeAdrenoMetal.publish', 0o644, b'1\n'))
     if prime_list:
         files.append((f'{prefix}/NativeAdrenoMetal.primelist', 0o644, prime_list.read_bytes()))
-    if prefix == 'GPUBundles':
+    if prefix == 'GPUBundles' and not hackios:
         application = PLUGIN / 'Shader Cache.app'
         if not application.is_dir():
             if not allow_no_shader_cache:
