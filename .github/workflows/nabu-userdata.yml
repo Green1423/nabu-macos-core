@@ -128,7 +128,7 @@ jobs:
               -H "Accept: application/vnd.github+json" \
               -H "X-GitHub-Api-Version: 2022-11-28" \
               -H "Content-Type: application/octet-stream" \
-              --data-binary "@$file" \
+              -T "$file" \
               "$upload_url?name=$name" > /dev/null
             echo "uploaded $name"
           }
