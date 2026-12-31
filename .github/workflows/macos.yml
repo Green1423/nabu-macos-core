@@ -71,6 +71,21 @@ on:
         description: Allow a synthetic non-secret platform seed (0000000000000001) for CI payload smoke builds when UNIXNU_UNIQUE_CHIP_ID is unset (NOT for hardware flashing)
         type: boolean
         default: false
+      unique_chip_id:
+        description: Per-installation platform seed (hex) passed to payload builds as --unique-chip-id
+        required: false
+        default: ""
+      gpu_backend:
+        description: GPU addon backend for payload builds (m2v is required for nabu's Adreno 640)
+        type: choice
+        options:
+          - m2v
+          - native
+        default: m2v
+      keep_images:
+        description: Build package/DarwinBoot EFI images and upload the private build outputs as artifacts
+        type: boolean
+        default: true
 
 permissions:
   contents: read
@@ -186,7 +201,7 @@ jobs:
       - name: Check the inputs
         id: check
         env:
-          HAS_CHIP_ID: ${{ secrets.UNIXNU_UNIQUE_CHIP_ID != '' }}
+          HAS_CHIP_ID: ${{ secrets.UNIXNU_UNIQUE_CHIP_ID != '' || inputs.unique_chip_id != '' }}
           CI_TEST_SEED: ${{ inputs.ci_test_seed }}
           OWNER_TRUST_CACHE: ${{ inputs.owner_trust_cache }}
           GROW_GIB: ${{ inputs.grow_gib }}
@@ -314,6 +329,41 @@ jobs:
           if [ -n "$UNIXNU_CI_OS" ]; then args+=(--os "$UNIXNU_CI_OS"); fi
           ./unixnu build kernel "${args[@]}"
 
+      - name: Build UniXNU EFI package
+        id: package
+        if: inputs.keep_images == true
+        continue-on-error: true
+        run: |
+          args=()
+          if [ -n "$UNIXNU_CI_OS" ]; then args+=(--os "$UNIXNU_CI_OS"); fi
+          ./unixnu build package "${args[@]}"
+
+      - name: Build DarwinBoot EFI driver
+        id: darwinboot
+        if: inputs.keep_images == true
+        continue-on-error: true
+        env:
+          WORK: ${{ steps.check.outputs.work }}
+        run: |
+          set -euo pipefail
+          TREE="$WORK/tree"
+          [ -d "$TREE" ] || TREE="$PWD/out/nabu/macos-27.3-26C5035r/nabu_macos_4k/tree"
+          EDK2=$(cd "$TREE/refer/edk2" && pwd -P)
+          OUTROOT="$PWD/package"
+          mkdir -p "$OUTROOT/Build/Conf"
+          export WORKSPACE="$OUTROOT"
+          export PACKAGES_PATH="$PWD:$PWD/package:$PWD/drivers/DarwinBoot:$EDK2"
+          export EDK_TOOLS_PATH="$EDK2/BaseTools"
+          export CONF_PATH="$OUTROOT/Build/Conf"
+          export PYTHON_COMMAND=python3
+          export PATH="$EDK_TOOLS_PATH/BinWrappers/PosixLike:$EDK_TOOLS_PATH/Source/C/bin:$PATH"
+          for f in target tools_def build_rule; do
+            [ -f "$CONF_PATH/$f.txt" ] || cp "$EDK_TOOLS_PATH/Conf/$f.template" "$CONF_PATH/$f.txt"
+          done
+          [ -x "$EDK2/BaseTools/Source/C/bin/GenFw" ] || make -C "$EDK2/BaseTools/Source/C" -j"$(sysctl -n hw.ncpu)"
+          build -p "$PWD/drivers/DarwinBoot/DarwinBootPkg/DarwinBoot.dsc" -m DarwinBootPkg/Driver/DarwinBoot.inf -a AARCH64 -b DEBUG -t CLANGPDB -n "$(sysctl -n hw.ncpu)"
+          find "$OUTROOT/Build" -name DarwinBoot.efi -print
+
       - name: Build userdata
         id: userdata
         if: contains(inputs.steps, 'userdata')
@@ -328,10 +378,16 @@ jobs:
         if: contains(inputs.steps, 'payload')
         env:
           UNIXNU_UNIQUE_CHIP_ID: ${{ secrets.UNIXNU_UNIQUE_CHIP_ID }}
+          INPUT_CHIP_ID: ${{ inputs.unique_chip_id }}
+          GPU_BACKEND: ${{ inputs.gpu_backend }}
           CI_TEST_SEED: ${{ inputs.ci_test_seed }}
           SKIP_SETUP: ${{ inputs.skip_setup }}
           OWNER_TRUST_CACHE: ${{ inputs.owner_trust_cache }}
         run: |
+          if [ -n "${INPUT_CHIP_ID:-}" ]; then
+            echo "::add-mask::$INPUT_CHIP_ID"
+            export UNIXNU_UNIQUE_CHIP_ID="$INPUT_CHIP_ID"
+          fi
           if [ -z "${UNIXNU_UNIQUE_CHIP_ID:-}" ] && [ "$CI_TEST_SEED" = true ]; then
             echo "::warning::Using synthetic CI-only test seed 0000000000000001 (NOT for real hardware flashing)"
             export UNIXNU_UNIQUE_CHIP_ID=0000000000000001
@@ -346,6 +402,7 @@ jobs:
           fi
           if [ -f "$RUNNER_TEMP/data.dbr" ]; then args+=(--data-ramdisk "$RUNNER_TEMP/data.dbr"); fi
           if [ "$SKIP_SETUP" = true ]; then args+=(--skip-setup); fi
+          if [ -n "${GPU_BACKEND:-}" ]; then args+=(--gpu-backend "$GPU_BACKEND"); fi
           if [ -n "$UNIXNU_CI_OS" ]; then args+=(--os "$UNIXNU_CI_OS"); fi
           ./unixnu build payload "${args[@]}"
 
@@ -414,6 +471,33 @@ jobs:
             echo "This workflow only checks that the build works. It publishes text logs (7 days) and no images."
             xcodebuild -version
           } >> "$GITHUB_STEP_SUMMARY"
+
+      - name: Stage private build images
+        id: stage
+        if: always() && inputs.keep_images == true && steps.check.outcome == 'success'
+        env:
+          WORK: ${{ steps.check.outputs.work }}
+        run: |
+          set -euo pipefail
+          rm -rf ci-images
+          mkdir -p ci-images/kernel ci-images/payload ci-images/package ci-images/darwinboot ci-images/runtime
+          [ -d "$WORK/kernel" ] && cp -a "$WORK/kernel/." ci-images/kernel/
+          [ -d "$WORK/payload" ] && cp -a "$WORK/payload/." ci-images/payload/
+          [ -d "$WORK/package/Build/Out" ] && cp -a "$WORK/package/Build/Out/." ci-images/package/
+          find package/Build -name DarwinBoot.efi -exec cp -v {} ci-images/darwinboot/ \; || true
+          for f in "$WORK"/runtime/*.json "$WORK"/runtime/*.dbr; do [ -f "$f" ] && cp -a "$f" ci-images/runtime/ || true; done
+          df -h .
+          du -sh ci-images || true
+          find ci-images -maxdepth 3 -type f | head -80
+
+      - name: Upload private build images
+        if: always() && inputs.keep_images == true && steps.check.outcome == 'success'
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: nabu-private-images-${{ github.run_attempt }}
+          path: ci-images/
+          if-no-files-found: warn
+          retention-days: 3
 
       - name: Remove proprietary inputs
         if: always()
