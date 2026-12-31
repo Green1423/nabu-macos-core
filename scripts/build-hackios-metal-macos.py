@@ -323,6 +323,7 @@ def build_plugin(plugin, mesa_build, venv, env, jobs):
     wrapper = plugin.parents[2] / 'clangxx-arm64e-macos27'
     wrapper.write_text('#!/bin/sh\n'
                        f'exec "{clangxx}" -target {TARGET} -isysroot "{sdk}" '
+                       f'-I"{ROOT / "patches/hackios"}" '
                        '-DHAKIOS_METAL_IOKIT=1 -fuse-cxa-atexit "$@"\n')
     wrapper.chmod(0o755)
     build_env = dict(env)
@@ -439,6 +440,15 @@ def main():
     args.out = args.out.resolve()
     if args.original_transport:
         os.environ['HACKIOS_ORIGINAL_TRANSPORT'] = '1'
+    # The kernel's ABI header is the source of truth.  When the device tree is
+    # present (the normal private payload build), fail before compiling if the
+    # copy used by the userland transport has drifted.
+    abi = ROOT / 'patches/hackios/NativeAdrenoABI.h'
+    device_abi = ROOT / 'device/gpu/upstream/Adreno6xx/NativeAdrenoABI.h'
+    if not abi.is_file():
+        raise SystemExit(f'missing transport ABI header: {abi}')
+    if device_abi.is_file() and abi.read_bytes() != device_abi.read_bytes():
+        raise SystemExit('patches/hackios/NativeAdrenoABI.h differs from the device kernel ABI header')
     args.source.mkdir(parents=True, exist_ok=True)
     args.mesa_root.mkdir(parents=True, exist_ok=True)
     args.version_root.mkdir(parents=True, exist_ok=True)
