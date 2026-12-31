@@ -127,13 +127,15 @@ public:
             return false;
         }
         const uint32_t probe[2] = {kTunnelMagic, 0xffffffffu};
+        bool found = false;
         for (uint32_t selector = 0; selector < 256; ++selector) {
             if (IOConnectCallStructMethod(port_, selector, probe, sizeof probe, nullptr, nullptr) == KERN_SUCCESS) {
-                selector_ = selector;
+                selector_ = int32_t(selector);
+                found = true;
                 break;
             }
         }
-        if (!selector_) {
+        if (!found) {
             setWhy(why, "AGXAccelerator admitted no ABI v2 selector (sandbox refused the tunnel)");
             IOServiceClose(port_);
             port_ = 0;
@@ -160,7 +162,7 @@ public:
         std::memcpy(packet, header, 8);
         if (inputBytes) std::memcpy(packet + 8, input, inputBytes);
         size_t copied = outputBytes;
-        kern_return_t result = IOConnectCallStructMethod(port_, selector_, packet, inputBytes + 8,
+        kern_return_t result = IOConnectCallStructMethod(port_, uint32_t(selector_), packet, inputBytes + 8,
                                                         outputBytes ? reply : nullptr,
                                                         outputBytes ? &copied : nullptr);
         if (result != KERN_SUCCESS) return posixError(result);
@@ -179,7 +181,7 @@ public:
 
 private:
     io_connect_t port_ = 0;
-    uint32_t selector_ = 0;
+    int32_t selector_ = -1;
     mach_timebase_info_data_t timebase_{};
 };
 
