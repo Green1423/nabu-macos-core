@@ -280,6 +280,16 @@ def find_llvm_as(env):
     raise SystemExit('llvm-as is required for HakiOS ycbcr kernels (brew install llvm)')
 
 
+def add_tool_prefixes(env):
+    # Mesa 25 needs GNU bison 3.7+; macOS still ships 2.3.  Homebrew installs
+    # bison and llvm keg-only, so both must be added explicitly.
+    for prefix in ('/opt/homebrew/opt/bison', '/usr/local/opt/bison'):
+        if (Path(prefix) / 'bin/bison').is_file():
+            env['PATH'] = str(Path(prefix) / 'bin') + os.pathsep + env.get('PATH', '')
+            break
+    return env
+
+
 def prepare_work(source, work, overlay, original_transport):
     if work.exists():
         shutil.rmtree(work)
@@ -435,6 +445,7 @@ def main():
     venv = ensure_venv(args.version_root)
     env = dict(os.environ)
     env['PATH'] = str(venv / 'bin') + os.pathsep + env.get('PATH', '')
+    add_tool_prefixes(env)
     mesa_src = ensure_mesa_source(args.source, args.version_root, args.mesa_root)
     mesa_build = ensure_mesa_build(args.source, mesa_src, args.mesa_root, env, args.jobs)
     work = ROOT / 'build/hackios-metal-work'
