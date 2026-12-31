@@ -340,6 +340,161 @@ index 1c7cb78..197cc3f 100644
 +    updateVotes(gReVotePending);
 +    schedulePoll();
  }
+diff --git a/package/NabuDebugLog.c b/package/NabuDebugLog.c
+new file mode 100644
+index 0000000..63862c0
+--- /dev/null
++++ b/package/NabuDebugLog.c
+@@ -0,0 +1,124 @@
++// SPDX-License-Identifier: MIT
++// Small debug-only writer for the nabu macOS bring-up. Once the SM8150 UFS
++// driver is ready it copies the kernel message buffer into the driver's
++// bounded diagnostic window at the end of hakios_data. Reads and writes stay
++// inside that already-open window; no filesystem or root mount is required.
++#include <stdint.h>
++#include <stdbool.h>
++#include <string.h>
++#include <kern/thread.h>
++#include <kern/clock.h>
++#include <mach/mach_time.h>
++#include <mach/kern_return.h>
++#include <IOKit/IOLib.h>
++
++struct nabu_msgbuf_layout {
++    int msg_magic;
++    int msg_size;
++    int msg_bufx;
++    int msg_bufr;
++    char *msg_bufc;
++};
++extern struct nabu_msgbuf_layout *msgbufp;
++
++extern int native_ufs_log_open(uint64_t *first_lba, uint64_t *blocks, const char **why);
++extern int native_ufs_log_write(uint64_t relative_block, uint32_t blocks, const void *source);
++
++#define NLOG_BLOCK_BYTES 4096u
++#define NLOG_MSG_BLOCKS 32u
++#define NLOG_TOTAL_BLOCKS (1u + NLOG_MSG_BLOCKS)
++#define NLOG_BUFFER_BYTES (NLOG_TOTAL_BLOCKS * NLOG_BLOCK_BYTES)
++
++static int nlog_started;
++
++static void nlog_put32(uint8_t *p, uint32_t value) {
++    p[0] = (uint8_t)(value >> 24);
++    p[1] = (uint8_t)(value >> 16);
++    p[2] = (uint8_t)(value >> 8);
++    p[3] = (uint8_t)value;
++}
++
++static void nlog_put64(uint8_t *p, uint64_t value) {
++    nlog_put32(p, (uint32_t)(value >> 32));
++    nlog_put32(p + 4, (uint32_t)value);
++}
++
++static uint32_t nlog_copy_msgbuf(uint8_t *out, uint32_t capacity) {
++    struct nabu_msgbuf_layout *m = msgbufp;
++    if (!m || !m->msg_bufc || m->msg_size <= 0 || m->msg_size > (16 * 1024 * 1024)) {
++        return 0;
++    }
++    int size = m->msg_size;
++    int x = m->msg_bufx;
++    if (x < 0 || x >= size) {
++        x = 0;
++    }
++    int start = size > (int)capacity ? size - (int)capacity : 0;
++    uint32_t n = 0;
++    for (int i = start; i < size && n < capacity; ++i) {
++        char c = m->msg_bufc[(x + i) % size];
++        if (c) {
++            out[n++] = (uint8_t)c;
++        }
++    }
++    return n;
++}
++
++static void nlog_thread(void *arg, wait_result_t wait) {
++    (void)arg;
++    (void)wait;
++    uint8_t *buffer = (uint8_t *)IOMallocAligned(NLOG_BUFFER_BYTES, NLOG_BLOCK_BYTES);
++    if (!buffer) {
++        return;
++    }
++    uint64_t first_lba = 0;
++    uint64_t window_blocks = 0;
++    uint64_t sequence = 0;
++    uint32_t rounds = 0;
++    uint32_t errors = 0;
++    const char *why = "none";
++    static const char note[] = "Nabu macOS kernel msgbuf debug log";
++
++    for (;;) {
++        if (!window_blocks) {
++            if (!native_ufs_log_open(&first_lba, &window_blocks, &why)) {
++                IOSleep(500);
++                continue;
++            }
++        }
++        memset(buffer, 0, NLOG_BUFFER_BYTES);
++        uint32_t copied = nlog_copy_msgbuf(buffer + NLOG_BLOCK_BYTES,
++                                           NLOG_MSG_BLOCKS * NLOG_BLOCK_BYTES);
++        memcpy(buffer, "NBLOG27A", 8);
++        nlog_put32(buffer + 8, 1);                 // version
++        nlog_put32(buffer + 12, 1);                // header blocks
++        nlog_put32(buffer + 16, NLOG_MSG_BLOCKS);  // message area blocks
++        nlog_put32(buffer + 20, copied);           // valid message bytes
++        nlog_put32(buffer + 24, (uint32_t)(msgbufp ? msgbufp->msg_size : 0));
++        nlog_put32(buffer + 28, (uint32_t)(msgbufp ? msgbufp->msg_bufx : 0));
++        nlog_put64(buffer + 32, first_lba);
++        nlog_put64(buffer + 40, window_blocks);
++        nlog_put64(buffer + 48, ++sequence);
++        nlog_put64(buffer + 56, mach_absolute_time());
++        nlog_put32(buffer + 64, rounds);
++        nlog_put32(buffer + 68, errors);
++        memcpy(buffer + 72, note, sizeof(note) - 1);
++        if (native_ufs_log_write(0, NLOG_TOTAL_BLOCKS, buffer)) {
++            rounds++;
++        } else {
++            errors++;
++        }
++        IOSleep(1000);
++    }
++}
++
++void nabu_debug_log_start(void) {
++    if (nlog_started) {
++        return;
++    }
++    nlog_started = 1;
++    thread_t thread = NULL;
++    if (kernel_thread_start(nlog_thread, NULL, &thread) == KERN_SUCCESS) {
++        thread_deallocate(thread);
++    }
++}
+diff --git a/package/SourceStorage.cpp b/package/SourceStorage.cpp
+index af453bd..d4c8c01 100644
+--- a/package/SourceStorage.cpp
++++ b/package/SourceStorage.cpp
+@@ -18,6 +18,9 @@ extern "C" IOService *native_ufs_source_create(void);
+ extern "C" bool native_source_root_policies_load(void);
+ extern "C" volatile uint32_t native_ufs_root_step;
+ extern "C" const char *volatile native_ufs_root_failure;
++#ifdef NABU_DEBUG_LOG
++extern "C" void nabu_debug_log_start(void);
++#endif
+ 
+ // NativeUfs polls the optional board diagnostic during window reads.
+ extern "C" __attribute__((weak)) void boot_progress_poll(void) {}
+@@ -92,6 +95,10 @@ extern "C" void native_source_storage_start(void)
+     if (!storageDriver) panic("SourceStorage: cannot allocate UFS service");
+     const char *step = !storageDriver->init() ? "init" : !storageDriver->attach(provider) ? "attach" :
+                        !storageDriver->start(provider) ? "start" : nullptr;
++#ifdef NABU_DEBUG_LOG
++    // Keep kernel logs available even when root-window preparation soft-fails.
++    nabu_debug_log_start();
++#endif
+     if (step) {
+         printf("SourceStorage: UFS %s soft-stopped (root step %u: %s)\n", step, native_ufs_root_step,
+                native_ufs_root_failure ? native_ufs_root_failure : "no reason recorded");
 diff --git a/package/thermal/APSL-2.0 b/package/thermal/APSL-2.0
 new file mode 100644
 index 0000000..4fc3393
@@ -1285,7 +1440,7 @@ index 87c6f73..6344211 100644
  [[area]]
  id = "diagnostics"
 diff --git a/scripts/build-nabu-macos27-storage.py b/scripts/build-nabu-macos27-storage.py
-index b918776..bcfd33d 100755
+index b918776..89647c8 100755
 --- a/scripts/build-nabu-macos27-storage.py
 +++ b/scripts/build-nabu-macos27-storage.py
 @@ -6,8 +6,8 @@ and VerifiedRoot (974f043d), applying clean SM8150 board adaptations:
@@ -1374,7 +1529,27 @@ index b918776..bcfd33d 100755
      cpp = replace_exact(
          cpp,
          'static unsigned logMode (void)\n'
-@@ -474,7 +501,7 @@ def patch_sm8150_ufs(src_dir):
+@@ -451,6 +478,19 @@ def patch_sm8150_ufs(src_dir):
+         'static unsigned logMode (void) { return 0; }',
+         'NativeUfs.cpp logMode read-only',
+     )
++    if os.environ.get('NABU_DEBUG_LOG') == '1':
++        cpp = replace_exact(
++            cpp,
++            'static unsigned logMode (void) { return 0; }',
++            'static unsigned logMode (void) { return 1; }',
++            'NativeUfs.cpp debug diagnostic log window',
++        )
++        cpp = replace_exact(
++            cpp,
++            '    if (hostWrite4k (0, gLogRegionFirst + rel, chunk, src) != kIOReturnSuccess) return 0;',
++            '    if (hostWrite4k (0, gLogRegionFirst + rel, chunk, src, true) != kIOReturnSuccess) return 0;',
++            'NativeUfs.cpp debug diagnostic log FUA',
++        )
+     # SM8150 UFS is not hardware dma-coherent; keep Stage-1 coherence probe off unless native-ufs-coherent=1
+     cpp = replace_exact(
+         cpp,
+@@ -474,7 +514,7 @@ def patch_sm8150_ufs(src_dir):
          '  uint32_t wbWanted = 1;\n'
          '  PE_parse_boot_argn ("native-ufs-wb", &wbWanted, sizeof (wbWanted));',
          '  uint32_t wbWanted = 0;\n'
@@ -1383,6 +1558,24 @@ index b918776..bcfd33d 100755
          'NativeUfs.cpp hostConfigureWriteBooster default off',
      )
      # Check SM8150 GCC UFS power/bus clocks before touching UFS_HC_BASE, and emit printf breadcrumbs
+@@ -1069,6 +1109,8 @@ OSDefineOperatorMethods(IOBlockStorageDevice)
+                 '-I', str(virtio_block_dir), '-I', str(tree / '.cache/xnu-work/osfmk')]
+     flags = ['-DNATIVE_UFS_SOURCE_API=1', '-DNATIVE_VERIFIED_BLOCK=1',
+              '-DNATIVE_VERIFIED_BLOCK_MULTI_POLICY=1', '-DNATIVE_VERIFIED_POLICY_HANDOFF=1']
++    if os.environ.get('NABU_DEBUG_LOG') == '1':
++        flags.append('-DNABU_DEBUG_LOG=1')
+     if os.environ.get('UNIXNU_XNU_TARGET') == 'macosx':
+         osx = out / 'macos-target.h'
+         osx.write_text('/* Generated: macOS IOStorageFamily ABI on iOS-triple kernel. */\n'
+@@ -1087,6 +1129,8 @@ OSDefineOperatorMethods(IOBlockStorageDevice)
+         verified_root_dir / 'adapters/xnu_crypto.c',
+         anchor,
+     ]
++    if os.environ.get('NABU_DEBUG_LOG') == '1':
++        sources.append(device / 'package/NabuDebugLog.c')
+     late_names = {'IOBlockStorageDevice.cpp', 'NativeUfs.cpp', 'NativeRamBlock.cpp'}
+     objcopy = find_objcopy()
+     print(f'nabu-source-storage: objcopy={objcopy or "asm-fallback"}', flush=True)
 diff --git a/scripts/test-nabu-root.py b/scripts/test-nabu-root.py
 new file mode 100644
 index 0000000..7549b0c
