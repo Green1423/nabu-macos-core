@@ -212,6 +212,14 @@ jobs:
             fi
           fi
 
+      - name: Prepare Metal translator and Turnip tools
+        if: contains(inputs.steps, 'payload') && inputs.gpu_backend == 'm2v'
+        run: |
+          brew install glslang shaderc spirv-tools
+          for tool in glslangValidator glslc spirv-val rustup cargo; do command -v "$tool"; done
+          rustup toolchain install 1.98.0 --profile minimal --component rust-src
+          cargo +1.98.0 --version
+
       - name: Check the inputs
         id: check
         env:
@@ -430,6 +438,10 @@ jobs:
           if [ "$INIT_DATA" = true ]; then
             steps=(kernel payload)
             args+=(--init-data)
+            if [ "$CI_TEST_SEED" = true ] && [ "$DEFCONFIG" = nabu_macos_4k_defconfig ]; then
+              export UNIXNU_DATA_GIB=192
+              args+=(--kernel-arg nabu-hakios=1 --kernel-arg data-persist=0)
+            fi
           elif [ -f "$RUNNER_TEMP/data.dbr" ]; then
             steps=(kernel payload)
           fi

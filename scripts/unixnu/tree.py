@@ -43,6 +43,23 @@ def _copy_scripts(source, destination):
         shutil.copy2(path, target)
 
 
+def nabu_m2v_inputs(ctx):
+    """Supply userspace build inputs without selecting the A740 kernel driver."""
+    for dest, source, marker in (
+            ('drivers/AdrenoMetal', ctx.root / 'drivers/AdrenoMetal', 'bridge/NativeMetalBridge.rs'),
+            ('kits/AdrenoPM4', ctx.root / 'kits/AdrenoPM4', 'AdrenoPM4.c'),
+            # Turnip and the plugin currently hard-code this include path. Give
+            # them the exact same header as build-nabu-macos27-adreno.py.
+            ('drivers/Adreno740', ctx.device / 'gpu/upstream/Adreno6xx', 'NativeAdrenoABI.h')):
+        if not (source / marker).is_file():
+            raise Error(f'missing nabu Metal input: {source / marker}')
+        path = ctx.tree / dest
+        if path.exists() and path.resolve() != source.resolve():
+            raise Error(f'conflicting nabu Metal input: {path}')
+        if not path.exists():
+            _link(source, path)
+
+
 def assemble(ctx, modules):
     log(f'tree {ctx.tree}')
     tree = ctx.tree
@@ -80,6 +97,9 @@ def assemble(ctx, modules):
     for module, name in components.aliases(ctx, modules):
         if module.path is not None:
             _link(module.path, tree / {'driver': 'drivers', 'kit': 'kits'}[module.kind] / name)
+    runtime = ctx.board.get('payload', {}).get('runtime', {})
+    if ctx.name == 'nabu' and runtime.get('target') == 'macos27' and getattr(ctx.args, 'gpu_backend', None) == 'm2v':
+        nabu_m2v_inputs(ctx)
     if not (tree / 'package').is_symlink():
         raise Error('no package module: this repository or --local-package must provide package/')
     (tree / 'scripts').mkdir(exist_ok=True)
