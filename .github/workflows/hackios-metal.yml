@@ -1,0 +1,84 @@
+name: HakiOS native Metal macOS 27 build
+
+# Development/CI job for the HakiOS Metal -> NIR -> ir3 -> PM4 userland driver.
+# The production payload build calls the same scripts/build-hackios-metal-macos.py.
+on:
+  workflow_dispatch:
+  push:
+    paths:
+      - '.github/workflows/hackios-metal.yml'
+      - 'scripts/build-hackios-metal-macos.py'
+      - 'patches/hackios/**'
+
+permissions:
+  contents: read
+
+env:
+  DEVELOPER_DIR: /Applications/Xcode_26.6.app/Contents/Developer
+  HOMEBREW_NO_AUTO_UPDATE: 1
+  HOMEBREW_NO_INSTALL_CLEANUP: 1
+  HOMEBREW_NO_ENV_HINTS: 1
+
+jobs:
+  build:
+    runs-on: macos-26
+    timeout-minutes: 120
+    steps:
+      - name: Check out UniXNU
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Set up Python
+        uses: actions/setup-python@5fda3b95a4ea91299a34e894583c3862153e4b97 # v7.0.0
+        with:
+          python-version: '3.13'
+
+      - name: Report macOS toolchain
+        run: |
+          set -euo pipefail
+          test -d "$DEVELOPER_DIR"
+          sw_vers
+          xcodebuild -version
+          xcrun --sdk macosx --show-sdk-path
+          xcrun --sdk macosx --show-sdk-version
+          clang --version | head -n 1
+
+      - name: Install llvm-as for the YCbCr AIR kernels
+        run: |
+          set -euo pipefail
+          llvm_prefix="$(brew --prefix llvm 2>/dev/null || true)"
+          if [ -z "$llvm_prefix" ] || [ ! -x "$llvm_prefix/bin/llvm-as" ]; then
+            brew install llvm
+            llvm_prefix="$(brew --prefix llvm)"
+          fi
+          test -x "$llvm_prefix/bin/llvm-as"
+          "$llvm_prefix/bin/llvm-as" --version | head -n 1
+
+      - name: Cache HakiOS checkout and Mesa compiler build
+        uses: actions/cache@0057852bfaa89a56745cba8c7296529d2fc39830 # v4.3.0
+        with:
+          path: .cache/hackios
+          key: hackios-macos27-${{ hashFiles('scripts/build-hackios-metal-macos.py') }}
+          restore-keys: hackios-macos27-
+
+      - name: Build HakiOS Metal bundle (toolchain smoke test)
+        run: |
+          set -euo pipefail
+          python3 scripts/build-hackios-metal-macos.py --original-transport --jobs "$(sysctl -n hw.ncpu)" --out build/hackios-metal-macos27
+
+      - name: Verify and inspect the bundle
+        run: |
+          set -euo pipefail
+          file build/hackios-metal-macos27/NativeAdrenoMetal.bundle/Contents/MacOS/NativeAdrenoMetal
+          codesign --verify --strict --verbose=2 build/hackios-metal-macos27/NativeAdrenoMetal.bundle
+          codesign --display --verbose=4 build/hackios-metal-macos27/NativeAdrenoMetal.bundle 2>&1 | grep -E 'Identifier|CDHash|Page size|Format|CodeDirectory'
+          otool -L build/hackios-metal-macos27/NativeAdrenoMetal.bundle/Contents/MacOS/NativeAdrenoMetal
+          find build/hackios-metal-macos27 -type f -maxdepth 5 -print | sort
+
+      - name: Upload HakiOS Metal bundle
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: hackios-metal-macos27
+          path: build/hackios-metal-macos27
+          if-no-files-found: error
