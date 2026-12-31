@@ -251,8 +251,18 @@ def preflight(ctx):
     log(f'kernel preflight: {len(ctx.component_specs)} selected components - archive inputs present')
 
 
+def nabu_adreno(ctx):
+    return (getattr(ctx, 'name', None) == 'nabu' and
+            ctx.board.get('board', {}).get('os_profile') == 'macos-27.3-26C5035r')
+
+
 def adreno_abi_sha256(ctx):
     header = ctx.tree / 'drivers/Adreno740/NativeAdrenoABI.h'
+    if nabu_adreno(ctx):
+        board_header = ctx.device / 'gpu/upstream/Adreno6xx/NativeAdrenoABI.h'
+        if not board_header.is_file() or (header.is_file() and sha256_file(header) != sha256_file(board_header)):
+            raise Error('Missing nabu A640 ABI header or conflicting Metal headers')
+        return sha256_file(board_header)
     return sha256_file(header) if header.is_file() else None
 
 
@@ -323,8 +333,15 @@ def build(ctx, modules):
         run(['python3', ctx.tree / 'scripts/prepare-storage-headers.py'], cwd=ctx.tree, env=env,
             log_file=ctx.logs / 'storage-headers.log')
     config = ctx.need_config()
-    adreno_abi = adreno_abi_sha256(ctx) if config.get('XNU_NATIVE_ADRENO') and config.get('XNU_BUILD_ARCHIVES') else None
+    # nabu links its own archive instead of the built-in XNU_NATIVE_ADRENO implementation.
+    nabu_gpu = nabu_adreno(ctx) and 'libNabuAdreno.a' in config.get('XNU_EXTRA_LD_ARCHIVES', '')
+    has_gpu = nabu_gpu or config.get('XNU_NATIVE_ADRENO')
+    adreno_abi = adreno_abi_sha256(ctx) if has_gpu and config.get('XNU_BUILD_ARCHIVES') else None
     build_archives(ctx, env)
+    if nabu_gpu:
+        staged = ctx.tree / 'build/nabu-adreno/source/NativeAdrenoABI.h'
+        if not staged.is_file() or sha256_file(staged) != adreno_abi:
+            raise Error('The compiled nabu A640 header differs from the Metal ABI')
     run(['bash', script], cwd=ctx.tree, env=env, log_file=ctx.logs / 'kernel.log')
     if adreno_abi and adreno_abi != adreno_abi_sha256(ctx):
         raise Error('Adreno ABI changed during the kernel build; rerun the build from a stable source tree')
