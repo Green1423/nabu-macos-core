@@ -1,5 +1,5 @@
 diff --git a/board.toml b/board.toml
-index 23b0e8a..ada1813 100644
+index 23b0e8a..b89a480 100644
 --- a/board.toml
 +++ b/board.toml
 @@ -231,7 +231,7 @@ kernel_args = [
@@ -11,6 +11,27 @@ index 23b0e8a..ada1813 100644
    "use_contiguous_hint=0",
    "native-source-storage=1", "native-ufs-root=1",
    "data-persist=2", "no-blank=1",
+@@ -265,6 +265,7 @@ tool = "scripts/build-boot-runtime.py"
+ target = "macos27"
+ build = "26C5035r"
+ gpu_addon = true
++gpu_backend = "hackios"
+ data_seed_tool = "scripts/make-macos-data-seed.py"
+ skip_setup = true
+ data_gib = 210
+diff --git a/gpu/upstream/Adreno6xx/NativeAdrenoAccelerator.cpp b/gpu/upstream/Adreno6xx/NativeAdrenoAccelerator.cpp
+index 8930298..99f2dfa 100644
+--- a/gpu/upstream/Adreno6xx/NativeAdrenoAccelerator.cpp
++++ b/gpu/upstream/Adreno6xx/NativeAdrenoAccelerator.cpp
+@@ -115,7 +115,7 @@ extern "C" IOReturn native_adreno_accelerator_publish(IOService *provider,uint32
+     static const char *const kGrantProcesses="backboardd,iconservicesagent";
+ #endif
+     if(!service->setProperty("MetalPluginName","NativeAdrenoMetal") ||
+-       !service->setProperty("MetalPluginClassName","NativeAdrenoMetalDevice") ||
++       !service->setProperty("MetalPluginClassName","HakiosMetalDevice") ||
+        !service->setProperty("NativeSandboxGrantProcess",kGrantProcesses) ||
+        !service->setProperty("NativeSandboxGrantEntitlement","com.apple.security.ts.opengl-or-metal") ||
+        !service->setProperty("NativeSandboxGrantConnectType",0x4147,32) ||
 diff --git a/package/NabuBacklight.cpp b/package/NabuBacklight.cpp
 index 48e24ff..e06d2f3 100644
 --- a/package/NabuBacklight.cpp
@@ -1338,7 +1359,7 @@ index 0000000..1cb3afc
 +
 +#endif
 diff --git a/porting.toml b/porting.toml
-index 87c6f73..6344211 100644
+index 87c6f73..513be52 100644
 --- a/porting.toml
 +++ b/porting.toml
 @@ -21,7 +21,7 @@ paths = ["board.toml", "feeds.toml", "components.toml", "configs/**", "dts/**",
@@ -1396,6 +1417,22 @@ index 87c6f73..6344211 100644
  completion = ["Frames are produced, retired and visible; the scanout path accepts userland presentation end to end."]
  limits = ["An intermittent bounded stall after the first frames is unresolved; backlight control and native DPU scanout are absent.", "Reported frame rates are scanout completion rates between committed samples, not panel FPS."]
  next_action = ["Install the packaged completion-wait fix candidate and check scanout completion past the five-frame point."]
+@@ -117,12 +117,12 @@ status = "device-verified"
+ components = ["NabuAdreno", "AdrenoMetal", "metal2vulkan", "ArmSmmu4K", "AdrenoPM4", "AdrenoFirmware"]
+ paths = ["gpu/**", "patches/adrenometal-*.patch", "patches/mesa-turnip-a640-trace-guard.patch", "dts/**", "scripts/build-nabu-adreno.py", "scripts/build-nabu-gpu-userprobe.py"]
+ inputs = ["Adreno 640 v2, chip-id 0x06040001, GMEM 1 MiB", "GPU MMIO 0x02c00000, GMU 0x02c6a000, RSCC 0x02c8d000, GPU SMMU 0x02ca0000, gpucc 0x02c90000, GCC 0x00100000, PDC 0x0b290000/0x0b490000, command DB 0x85f20000, RPMh 0x18220000, AOP 0x0c300000 with doorbell 0x17c00000, ZAP region 0x98f15000", "Vendor firmware a630_sqe.fw, a640_gmu.bin, a640_zap.{mdt,b02} from the device vendor partition"]
+-configuration = ["nabu-gpu=1 gates GMU/SMMU/CP bring-up; the driver publishes the AGXAccelerator with MetalPluginName=NativeAdrenoMetal.", "The Metal plugin loads through the signed bundle path; Turnip runs the A640 backend through metal2vulkan."]
++configuration = ["nabu-gpu=1 gates GMU/SMMU/CP bring-up; the driver publishes the AGXAccelerator with MetalPluginName=NativeAdrenoMetal and MetalPluginClassName=HakiosMetalDevice.", "The Metal plugin is HakiOS 27.2's native Metal -> NIR -> ir3 -> PM4 userspace driver, linked against an AGXAccelerator NativeAdreno ABI v2 transport. The private macOS 27.3 CI uses gpu_backend=hackios and does not build the m2v/Turnip route."]
+ procedure = ["Build the metal profile with the plugin addon and trust, install the ESP payload, and count command buffers, imports and scanout completions in the committed capture."]
+-findings = ["A640 compute graphs and scanout ran on hardware: run 9048 completed 2752/2752 command buffers and the Metal path composed the desktop.", "A waiting design defect coupled GPU completion to handler delivery (dispatch_group_wait after runtime waits), producing the observed five-frame stall; the decoupling patch is packaged, host-verified and held for installation.", "Five Metal async-creation APIs ran their callbacks synchronously on the calling thread; the fixed candidate passed 20 bounded regressions and is packaged.", "Six board patches to unixnu-adrenometal are kept in patches/components; upstream carries a different fixed-eight-slot import reuse model that does not fit this board contract."]
++findings = ["A640 compute graphs and scanout ran on hardware with the earlier NativeAdreno/m2v pair: run 9048 completed 2752/2752 command buffers and the Metal path composed the desktop.", "The macOS 27.3 nabu tree now builds HakiOS 27.2's native Metal userland driver for arm64e/4 KiB with an AGXAccelerator NativeAdreno ABI v2 transport. Its macOS build and 4 KiB signature have passed host CI; the first WindowServer run on this combination is still required.", "The transport supports owned BO allocations, host IOSurface imports, CPU mappings, queues, ABI v2 submissions, fence waits and SurfaceInfo for the HakiOS Metal core. The old Turnip/metal2vulkan userspace packages are not selected by the macOS 27.3 CI."]
+ completion = ["GPU submits command buffers through the CP, fences retire, Metal serves userland clients and the compositor presents frames."]
+ limits = ["The stall defect is not proven resolved on hardware; CoreImage NBLibrary externFunctionNames gaps crash iconservicesagent without blocking the desktop.", "ZAP secure path, full power states and GMU frequency policy are not implemented."]
+-next_action = ["Run the packaged async-fix/completion-wait candidate and confirm sustained frame production."]
++next_action = ["Boot the HakiOS Metal bundle with the current AGXAccelerator ABI v2 kernel, confirm the plugin and transport initialize in WindowServer, then verify GPU-composited frames on hardware."]
+ evidence = [{ kind = "device", reference = "https://github.com/zzweiqing/hackios-mac-batch/actions/runs/41265722207", command = "py -3 -B tools/nabu_esp_log.py pull --root", revision = "12a070555a9ef321df367311b4812f2bfa87beac", result = "Run 9048: AGXAccelerator published, Metal plugin active, 2752/2752 command buffers, GPU-composited UI on hardware." }, { kind = "host", reference = "https://github.com/zzweiqing/hackios-mac-batch/actions/runs/41388287775", command = "workflow dispatch nabu-turnip.yml --turnip-only --async-fix", revision = "12a070555a9ef321df367311b4812f2bfa87beac", result = "Async-creation fix candidate built, signed and packaged; 20 bounded regressions passed on the host harness." }, { kind = "source", reference = "gpu/a640/NabuGpuScanout.cpp", result = "A640 board windows, firmware binding and GMU bring-up code for the SM8150 GPU block." }]
+ 
+ [[area]]
 @@ -155,17 +155,17 @@ evidence = []
  
  [[area]]
