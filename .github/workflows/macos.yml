@@ -80,12 +80,11 @@ on:
         required: false
         default: ""
       gpu_backend:
-        description: GPU addon backend for payload builds (m2v is required for nabu's Adreno 640)
+        description: GPU addon backend for payload builds (nabu uses HakiOS native Metal)
         type: choice
         options:
-          - m2v
-          - native
-        default: m2v
+          - hackios
+        default: hackios
       keep_images:
         description: Build package/DarwinBoot EFI images and upload the private build outputs as artifacts
         type: boolean
