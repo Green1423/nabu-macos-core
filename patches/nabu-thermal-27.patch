@@ -1183,7 +1183,7 @@ index 0000000..1cb3afc
 +
 +#endif
 diff --git a/porting.toml b/porting.toml
-index 87c6f73..bd73c9f 100644
+index 87c6f73..6344211 100644
 --- a/porting.toml
 +++ b/porting.toml
 @@ -21,7 +21,7 @@ paths = ["board.toml", "feeds.toml", "components.toml", "configs/**", "dts/**",
@@ -1209,16 +1209,25 @@ index 87c6f73..bd73c9f 100644
  completion = ["ncpus=avail=topo=8, every secondary reaches its startup checkpoint and SGI IPI is delivered to all cores."]
  limits = ["Scheduler-level CPU power management (EPSS) and idle states are not implemented."]
  next_action = ["Re-run the SMP sample set on the next candidate to confirm IPI delivery stays healthy."]
-@@ -77,7 +77,7 @@ paths = ["ufs/**", "scripts/build-nabu-ufs*.py", "scripts/build-nabu-ram-block.p
+@@ -73,25 +73,25 @@ evidence = [{ kind = "device", reference = "https://github.com/zzweiqing/hackios
+ id = "storage"
+ status = "device-verified"
+ components = ["ShengUfs", "RamBlock", "VirtioMmioBlock", "AppleKeyStoreState", "VerifiedRoot"]
+-paths = ["ufs/**", "scripts/build-nabu-ufs*.py", "scripts/build-nabu-ram-block.py", "scripts/build-nabu-owner-root.py", "dts/**", "board.toml", "proprietary-files.txt"]
++paths = ["ufs/**", "scripts/build-nabu-ufs*.py", "scripts/build-nabu-ram-block.py", "scripts/build-nabu-owner-root.py", "dts/**", "board.toml", "proprietary-files.txt", "scripts/build-nabu-macos27-storage.py", "scripts/test-nabu-root.py"]
  inputs = ["SM8150 UFS host controller at 0x01d84000, GCC window 0x177000, SMMU 0x15000000 stream 0x300, 4096-byte blocks", "Unallocated LUN0 range LBA 2739747-18364746 after Ubuntu partition removal; OS window at LBA 2739968 and SystemOS window at LBA 4204809"]
  configuration = ["native-ufs-root=1 with direct window boot arguments publishes the OS and SystemOS windows as block devices.", "Data volume is a volatile RAM block seeded at boot with UUID 0A5EED00-0000-4000-8000-000000000001; the SystemOS cryptex union-mounts as the cache carrier C374ACD3-75FE-4FAD-B02E-FC3C9A86DA11."]
- procedure = ["Stage the DMG windows into the UFS range, boot with the direct window arguments, and verify root mount plus launchd execution from the committed log."]
+-procedure = ["Stage the DMG windows into the UFS range, boot with the direct window arguments, and verify root mount plus launchd execution from the committed log."]
 -findings = ["The driver publishes LUN0 as a 4K read/write block device and the original window reader performs the 512-byte unit conversion.", "System volume mount and launchd execution were captured in the committed log; the RAM Data seed lets SpringBoard reach the UI.", "Persistent on-disk Data is deliberately not in the current profile; the RAM block keeps the session volatile.", "The record uses the canonical upstream ids ShengUfs/RamBlock for the proven NativeUfs/NativeRamBlock pins; VerifiedRoot closes the ShengUfs dependency set at 2854c61f."]
-+findings = ["The driver publishes LUN0 as a 4K read/write block device and the original window reader performs the 512-byte unit conversion.", "System volume mount and launchd execution were captured in the committed log; the RAM Data seed lets SpringBoard reach the UI.", "Persistent on-disk Data is deliberately not in the current profile; the RAM block keeps the session volatile.", "The record uses the canonical upstream ids ShengUfs/RamBlock for the proven NativeUfs/NativeRamBlock pins; VerifiedRoot closes the ShengUfs dependency set at 2854c61f.", "The macOS 26C5035r UFS adapter expects a single macos GPT partition. The separate HakiOS volumes have different names and are not install targets for this profile."]
++procedure = ["Stage the DMG windows into the UFS range, boot with the direct window arguments, and verify root mount plus launchd execution from the committed log.", "On a Linux host with libssl-dev run CXX=clang++ python3 scripts/test-nabu-root.py /path/to/tree/drivers/NativeUfs."]
++findings = ["The driver publishes LUN0 as a 4K read/write block device and the original window reader performs the 512-byte unit conversion.", "System volume mount and launchd execution were captured in the committed log; the RAM Data seed lets SpringBoard reach the UI.", "Persistent on-disk Data is deliberately not in the current profile; the RAM block keeps the session volatile.", "The record uses the canonical upstream ids ShengUfs/RamBlock for the proven NativeUfs/NativeRamBlock pins; VerifiedRoot closes the ShengUfs dependency set at 2854c61f.", "The macOS 26C5035r default requires macos. An explicit nabu-hakios=1 probe selects only GPT slot 34 named hakios_data with 56613632 sectors, disables the persistent store, UFS logging and WriteBooster, and still requires SHNGROOT. Existing HFSX data has no root windows. No macOS device evidence."]
  completion = ["Root mounts, launchd starts, and the Data seed behaves correctly for the boot session."]
  limits = ["No persistent Data writes yet; media writes outside the window are not implemented.", "UFS error recovery, multiple LUNs and power collapse remain unverified."]
  next_action = ["Add a bounded persistent Data region in the unallocated range once the current windows stay stable."]
-@@ -87,11 +87,11 @@ evidence = [{ kind = "device", reference = "https://github.com/zzweiqing/hackios
+-evidence = [{ kind = "device", reference = "https://github.com/zzweiqing/hackios-mac-batch/actions/runs/41265722207", command = "py -3 -B tools/nabu_esp_log.py pull --root", revision = "12a070555a9ef321df367311b4812f2bfa87beac", result = "Committed log shows UFS requests completing and the system volume mounted before userland start." }]
++evidence = [{ kind = "device", reference = "https://github.com/zzweiqing/hackios-mac-batch/actions/runs/41265722207", command = "py -3 -B tools/nabu_esp_log.py pull --root", revision = "12a070555a9ef321df367311b4812f2bfa87beac", result = "Committed log shows UFS requests completing and the system volume mounted before userland start." }, { kind = "source", reference = "scripts/test-nabu-root.py", result = "Exercises two store modes and 20 simulated GPT cases against the patched NativeUfs parser." }]
+ 
+ [[area]]
  id = "display"
  status = "device-verified"
  components = ["GopFramebuffer", "NabuPlatform", "device"]
@@ -1261,12 +1270,209 @@ index 87c6f73..bd73c9f 100644
  
  [[area]]
  id = "packaging"
-@@ -175,7 +175,7 @@ paths = ["scripts/**", "source-ci/**", "tools/**", "device_bringup/**", "docs/**
+@@ -175,11 +175,11 @@ paths = ["scripts/**", "source-ci/**", "tools/**", "device_bringup/**", "docs/**
  inputs = ["j171ap 21H16 kernelcache 2c395d03, DeviceTree.j171ap.im4p 1d5ce5ee, OS and SystemOS trust caches", "Prelink slide -0x1360000, early security init com.apple.driver.AppleMobileFileIntegrity=0xfffffff005b70ae0", "User-produced ipsw-21h16-small.zip (source-ci/prepare_ipsw_input.py), owner policies and the display reference; see docs/BUILD-INPUTS.zh-CN.md"]
  configuration = ["Compact loader keeps the original __TEXT layout; prelink roots close APFS, AMFI, sandbox, IOSurface, IOMobileGraphicsFamily, IOHID and IOGPUFamily.", "The ESP payload is Payloads/<entry>.macho + .adt + .trustcache + initrd under the TOML menu; ESP files UniXNU.efi and DarwinBoot.efi are preserved during candidate installs.", "source-ci/nabu-build.sh mirrors the proven CI flow (baseline board rewrite, prepare_source.py, unixnu defconfig+build, collect_outputs); scripts/package.sh emits the ESP payload via unixnu payload on the resolved tree."]
  procedure = ["Stage the baseline board with source-ci/nabu-build.sh, assemble and patch the pinned upstream with source-ci/prepare_source.py, then ./unixnu defconfig + build kernel inside the resolved tree.", "Package the ESP file set with scripts/package.sh (official path) or the host packagers under device_bringup/xnu_stage (per-profile proven packagers), then install under a verified rollback receipt."]
 -findings = ["Install replaces only the kernel file and menu text under transaction receipts; the ESP is unmounted and backups close before reboot.", "The packaged artifact is a ~101 MiB Mach-O; memory-budget checks bound kernel, ADT, trust and initrd inside the loader window.", "feeds.toml pins the full selected component set to the proven submodule commits so ./unixnu fetch resolves the recorded sources; nabu-only components remain declared in components.toml pending upstream registration."]
-+findings = ["Install replaces only the kernel file and menu text under transaction receipts; the ESP is unmounted and backups close before reboot.", "The packaged artifact is a ~101 MiB Mach-O; memory-budget checks bound kernel, ADT, trust and initrd inside the loader window.", "feeds.toml pins the full selected component set to the proven submodule commits so ./unixnu fetch resolves the recorded sources; nabu-only components remain declared in components.toml pending upstream registration.", "The macOS 26C5035r CPU driver, including the TSENS monitor, builds in the legacy display archive. The panel work loop builds in libNabuPeripherals."]
++findings = ["Install replaces only the kernel file and menu text under transaction receipts; the ESP is unmounted and backups close before reboot.", "The packaged artifact is a ~101 MiB Mach-O; memory-budget checks bound kernel, ADT, trust and initrd inside the loader window.", "feeds.toml pins the full selected component set to the proven submodule commits so ./unixnu fetch resolves the recorded sources; nabu-only components remain declared in components.toml pending upstream registration.", "The macOS 26C5035r CPU driver, including the TSENS monitor, builds in the legacy display archive. The panel work loop builds in libNabuPeripherals.", "The 26C5035r storage archive now contains an opt-in read-only GPT selector for HakiOS. The board profile does not enable it."]
  completion = ["A clean checkout produces identical kernel and package outputs; hardware boots the packaged payload."]
  limits = ["The packaging pipeline is project-specific; migration to the shared package action is pending.", "Owner trust-cache signing flow is not part of the public path."]
  next_action = ["Wire scripts/package.sh to produce the ESP payload from a clean checkout under the package action."]
+-evidence = [{ kind = "device", reference = "https://github.com/zzweiqing/hackios-mac-batch/actions/runs/41287217331", command = "py -3 -B tools/nabu_esp_log.py pull --root", revision = "12a070555a9ef321df367311b4812f2bfa87beac", result = "Candidates install through receipt-verified ESP transactions and produce committed boot captures, e.g. sequences 7831 and 9048." }]
++evidence = [{ kind = "device", reference = "https://github.com/zzweiqing/hackios-mac-batch/actions/runs/41287217331", command = "py -3 -B tools/nabu_esp_log.py pull --root", revision = "12a070555a9ef321df367311b4812f2bfa87beac", result = "Candidates install through receipt-verified ESP transactions and produce committed boot captures, e.g. sequences 7831 and 9048." }, { kind = "source", reference = "scripts/build-nabu-macos27-storage.py", result = "SM8150 UFS adapter applies the partition guard before building the source storage archive." }]
+ 
+ [[area]]
+ id = "diagnostics"
+diff --git a/scripts/build-nabu-macos27-storage.py b/scripts/build-nabu-macos27-storage.py
+index b918776..bcfd33d 100755
+--- a/scripts/build-nabu-macos27-storage.py
++++ b/scripts/build-nabu-macos27-storage.py
+@@ -6,8 +6,8 @@ and VerifiedRoot (974f043d), applying clean SM8150 board adaptations:
+   - Compatible: qcom,sm8150-ufshc / qcom,ufshc
+   - GCC UFS offsets: SM8150 (gcc-sm8150.c; no separate memphy GDSC at 0x9e000)
+   - SMMUv2: apps_smmu@0x15000000 size 0x100000, stream ID 0x300, firmware bypass reuse
+-  - GPT target partition: "macos" (leaves Googlebook OS "userdata" untouched)
+-  - Read-only during bring-up (storeMode() = 0, logMode() = 0)
++  - GPT target "macos" by default, never Android "userdata".
++  - nabu-hakios=1 selects only the recorded sda34 geometry for read-only inspection.
+   - Deferred metaclass registration with pure-assembly fallback when llvm-objcopy is absent.
+ """
+ import argparse
+@@ -257,13 +257,15 @@ def patch_sm8150_ufs(src_dir):
+     )
+     cmds_path.write_text(cmds, encoding='utf-8')
+ 
+-    # 3. RootLayout.h -> target GPT partition "macos" and log discovered GPT partitions
++    # Keep the full GPT checks and compare UTF-16LE through the terminating NUL.
+     layout_path = src_dir / 'RootLayout.h'
+     layout = layout_path.read_text(encoding='utf-8')
+     layout = replace_exact(
+         layout,
+         'static const char wanted[] = "userdata";',
+-        'static const char wanted[] = "macos";',
++        'const bool probe = nabuHakiosProbe ();\n'
++        '  const char *wanted = probe ? "hakios_data" : "macos";\n'
++        '  const unsigned wantedBytes = probe ? sizeof ("hakios_data") : sizeof ("macos");',
+         'RootLayout.h target partition',
+     )
+     layout = replace_exact(
+@@ -285,13 +287,26 @@ def patch_sm8150_ufs(src_dir):
+         '             static_cast<unsigned long long> (((entryLast - entryFirst + 1) * 4096ULL) >> 20));\n'
+         '    }\n'
+         '    bool match = true;\n'
+-        '    for (unsigned c = 0; c < sizeof (wanted); c++) {',
++        '    for (unsigned c = 0; c < wantedBytes; c++) {',
+         'RootLayout.h GPT logging',
+     )
++    layout = replace_exact(
++        layout,
++        '    if (match) {\n      if (found) {',
++        '    if (match) {\n'
++        '      if (probe && (index != 33 || entryLast - entryFirst + 1 != 56613632ULL)) {\n'
++        '        *why = "unexpected hakios_data slot or size";\n'
++        '        return false;\n'
++        '      }\n'
++        '      if (found) {',
++        'RootLayout.h nabu probe geometry',
++    )
++    layout = replace_exact(layout, 'duplicate userdata partition', 'duplicate root partition',
++                           'RootLayout.h duplicate partition error')
+     layout = replace_exact(
+         layout,
+         '*why = "no userdata partition";',
+-        '*why = "no macos partition";',
++        '*why = probe ? "no hakios_data partition" : "no macos partition";',
+         'RootLayout.h missing partition error',
+     )
+     layout_path.write_text(layout, encoding='utf-8')
+@@ -305,6 +320,11 @@ def patch_sm8150_ufs(src_dir):
+         cpp,
+         '#include "RootTransportLayout.h"\n',
+         '#include "RootTransportLayout.h"\n'
++        'static bool nabuHakiosProbe (void)\n'
++        '{\n'
++        '  uint32_t probe = 0;\n'
++        '  return PE_parse_boot_argn ("nabu-hakios", &probe, sizeof (probe)) && probe == 1;\n'
++        '}\n'
+         'static void nabuBusyWaitUs (uint32_t usec)\n'
+         '{\n'
+         '  uint64_t deadline = 0;\n'
+@@ -435,7 +455,14 @@ def patch_sm8150_ufs(src_dir):
+     # Replace SM8550 stream ID 0x60 with SM8150 stream ID 0x300
+     cpp = replace_exact(cpp, 'smmuBypassStream (0x60,', 'smmuBypassStream (0x300,', 'NativeUfs.cpp stream ID', count=2)
+     cpp = replace_exact(cpp, '(smr ^ 0x60U)', '(smr ^ 0x300U)', 'NativeUfs.cpp inspectSmmu stream ID', count=1)
+-    # Allow data-persist (0/1/2) on Part 32 ("macos"); keep logMode() closed.
++    # A payload may inherit data-persist=2. Never open a store on the HakiOS probe.
++    cpp = replace_exact(
++        cpp,
++        'static unsigned storeMode (void)\n{\n  static int cached = -1;',
++        'static unsigned storeMode (void)\n{\n  static int cached = -1;\n'
++        '  if (cached < 0 && nabuHakiosProbe ()) cached = 0;',
++        'NativeUfs.cpp refuse persistent store on HakiOS',
++    )
+     cpp = replace_exact(
+         cpp,
+         'static unsigned logMode (void)\n'
+@@ -474,7 +501,7 @@ def patch_sm8150_ufs(src_dir):
+         '  uint32_t wbWanted = 1;\n'
+         '  PE_parse_boot_argn ("native-ufs-wb", &wbWanted, sizeof (wbWanted));',
+         '  uint32_t wbWanted = 0;\n'
+-        '  PE_parse_boot_argn ("native-ufs-wb", &wbWanted, sizeof (wbWanted));',
++        '  if (!nabuHakiosProbe ()) PE_parse_boot_argn ("native-ufs-wb", &wbWanted, sizeof (wbWanted));',
+         'NativeUfs.cpp hostConfigureWriteBooster default off',
+     )
+     # Check SM8150 GCC UFS power/bus clocks before touching UFS_HC_BASE, and emit printf breadcrumbs
+diff --git a/scripts/test-nabu-root.py b/scripts/test-nabu-root.py
+new file mode 100644
+index 0000000..7549b0c
+--- /dev/null
++++ b/scripts/test-nabu-root.py
+@@ -0,0 +1,87 @@
++#!/usr/bin/env python3
++"""Host test of the patched NativeUfs parser. Pass tree/drivers/NativeUfs (OpenSSL dev required)."""
++import os
++from pathlib import Path
++import runpy
++import shutil
++import subprocess
++import sys
++import tempfile
++
++
++def main(source):
++    build = runpy.run_path(str(Path(__file__).with_name('build-nabu-macos27-storage.py')))
++    with tempfile.TemporaryDirectory() as tmp:
++        ufs = shutil.copytree(source, Path(tmp) / 'ufs', ignore=shutil.ignore_patterns('.git'))
++        build['patch_sm8150_ufs'](ufs)
++        cpp = (ufs / 'NativeUfs.cpp').read_text()
++        # Use the production policy and the upstream in-memory GPT / SHA256 fixture.
++        def function(signature):
++            start = cpp.index(signature + '\n{')
++            return cpp[start:cpp.index('\n}', start) + 2]
++
++        policy = '\n'.join([function('static bool nabuHakiosProbe (void)'),
++                            function('static unsigned storeMode (void)')])
++        fixture = (ufs / 'tests/RootLayout.cpp').read_text().split('static void expect(')[0]
++        fixture = fixture.replace('#include "../RootLayout.h"', r'''
++#define IOLog(...) ((void)0)
++static uint32_t probe;
++static bool PE_parse_boot_argn(const char *key, uint32_t *value, size_t) {
++  *value = !strcmp(key, "nabu-hakios") ? probe : 2; // inherited data-persist=2
++  return true;
++}
++''' + policy + '\n#include "../RootLayout.h"')
++        fixture = fixture.replace('entries,32*128', 'entries,64*128')
++        test = ufs / 'tests/NabuRoot.cpp'
++        test.write_text(fixture + r'''
++static void entry(unsigned slot, const char *name, uint64_t start, uint64_t blocks) {
++  auto *p = entries + slot * 128;
++  p[0] = 1;
++  put64(p+32, start); put64(p+40, start+blocks-1);
++  for(unsigned c=0; name[c]; ++c) p[56+c*2] = name[c];
++}
++static void check(bool ok, const char *name, unsigned slot=33, uint64_t blocks=56613632,
++                  bool duplicate=false, bool badCrc=false, bool hfs=false) {
++  fixture();
++  memset(entries, 0, sizeof(entries));
++  put32(header+80, 64); put64(header+32, 120000000); put64(header+48,119999995);
++  entry(slot, name, userdata, blocks);
++  if(duplicate) entry(35, name, 60000000, blocks);
++  if(hfs) { memset(manifest,0,4096); memcpy(manifest+1024,"HX",2); }
++  checksums();
++  if(badCrc) entries[16] ^= 1;
++  RootLayout layout;
++  const char *why = nullptr;
++  assert(findRootLayout(&layout,&why) == ok);
++  assert(reads == (ok ? 3u : 2u));  // no sector read on a refused target
++  if(ok) {
++    assert(layout.userdataFirst == userdata);
++    assert(layout.manifestStatus == (hfs ? 1u : 0u));
++    assert(layout.windows == (hfs ? 0u : 2u));
++  }
++}
++int main(int argc, char **) {
++  probe = argc == 2;
++  assert(storeMode() == (probe ? 0u : 2u));
++  check(!probe, "macos", 31);
++  check(false, "userdata");
++  check(false, "hakios_system", 31);
++  check(probe, "hakios_data");
++  check(probe, "hakios_data", 33, 56613632, false, false, true);
++  check(false, "hakios_data2");
++  check(false, "hakios_data", 32);
++  check(false, "hakios_data", 33, 56613631);
++  check(false, probe ? "hakios_data" : "macos", 33, 56613632, true);
++  check(false, probe ? "hakios_data" : "macos", 33, 56613632, false, true);
++}
++''')
++        exe = Path(tmp) / 'nabu-root'
++        subprocess.run([os.getenv('CXX', 'c++'), '-std=c++17', '-fsanitize=address,undefined',
++                        '-fno-sanitize-recover=all', str(test), '-lcrypto', '-o', str(exe)], check=True)
++        for args in ([], ['probe']):
++            subprocess.run([str(exe), *args], check=True)
++        print('PASS NativeUfs default and nabu-hakios=1, 20 GPT cases and data-persist overrides')
++
++
++if __name__ == '__main__':
++    main(Path(sys.argv[1]))
