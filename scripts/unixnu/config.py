@@ -75,8 +75,8 @@ def load_build_options(args):
                 raise Error(f'{path}: boot_menu_theme must be default or oc-like')
         if key == 'gpu_backend':
             value = value.lower()
-            if value not in ('native', 'm2v'):
-                raise Error(f'{path}: gpu_backend must be native or m2v')
+            if value not in ('native', 'hackios', 'm2v'):
+                raise Error(f'{path}: gpu_backend must be native, hackios or m2v')
         if getattr(args, key, None) is not None or os.environ.get(BUILD_ENV.get(key, '')):
             continue
         if key in BUILD_PATHS or (key == 'ipsw' and '://' not in value):
