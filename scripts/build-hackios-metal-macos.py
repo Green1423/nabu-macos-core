@@ -207,6 +207,7 @@ def write_cross_file(path, sdk_path, env):
     content = f'''[binaries]
 c = ['{clang}', '-target', '{TARGET}', '-isysroot', '{sdk_path}', '-O2', '-g']
 cpp = ['{clangxx}', '-target', '{TARGET}', '-isysroot', '{sdk_path}', '-O2', '-g', '-fuse-cxa-atexit']
+objc = ['{clang}', '-target', '{TARGET}', '-isysroot', '{sdk_path}', '-O2', '-g']
 ar = '{ar}'
 ranlib = '{ranlib}'
 strip = '{strip}'
