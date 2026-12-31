@@ -138,6 +138,18 @@ def build_native_plugin(target='macos27', pagesize=None):
     return out_dir
 
 
+def build_hackios_plugin(target='macos27', pagesize=None):
+    """Build HakiOS' direct Metal -> NIR -> ir3 -> PM4 userspace driver for AGXAccelerator ABI v2."""
+    if target != 'macos27':
+        raise ValueError(f'HakiOS Metal backend supports macos27 only, got {target!r}')
+    pagesize = resolve_pagesize({'page_size': pagesize} if pagesize is not None else None)
+    if pagesize != 4096:
+        raise ValueError(f'HakiOS Metal backend requires 4 KiB userland pages, got {pagesize}')
+    out_dir = ROOT / f'build/hackios-metal-{target}'
+    script('build-hackios-metal-macos.py', '--out', out_dir)
+    return out_dir
+
+
 def build_boot_shims(work, base=None, pagesize=None):
     """macOS on a read-only root container: the owner apfs_boot_util (scripts/macos-boot-shims) below bootshim/ of the addon
     (BASE, or one of its own), which the kernel shows over apfs.fs/Contents/Resources with apfs-boot-shim=1."""
@@ -490,13 +502,20 @@ def main():
                            '--build', request['build'], *(['--skip-setup'] if request.get('skip_setup') else []))
                 if addon is None and want_addon:
                     gpu_backend = request.get('gpu_backend') or ('native' if request['target'] in ('macos27', 'ios27') else 'm2v')
-                    if gpu_backend not in ('native', 'm2v'):
+                    if gpu_backend not in ('native', 'hackios', 'm2v'):
                         raise SystemExit(f'unsupported gpu_backend: {gpu_backend}')
-                    prime_list = (make_prime_list(request, work, mount)
-                                  if request['target'] == 'macos27' and gpu_backend == 'm2v' else None)
-                    plugin = (build_native_plugin(request['target'], pagesize=pagesize)
-                              if request['target'] in ('macos27', 'ios27') and gpu_backend == 'native'
-                              else build_plugin(request['target'], pagesize=pagesize))
+                    if gpu_backend == 'hackios':
+                        if request['target'] != 'macos27':
+                            raise SystemExit('gpu_backend=hackios requires the macos27 target')
+                        plugin = build_hackios_plugin(request['target'], pagesize=pagesize)
+                        prime_list = None
+                    elif gpu_backend == 'native':
+                        plugin = build_native_plugin(request['target'], pagesize=pagesize)
+                        prime_list = None
+                    else:
+                        plugin = build_plugin(request['target'], pagesize=pagesize)
+                        prime_list = (make_prime_list(request, work, mount)
+                                      if request['target'] == 'macos27' else None)
                     extra = []
                     if prime_list is not None:
                         extra += ['--prime-list', prime_list]
@@ -508,8 +527,10 @@ def main():
                     # macOS: the plugin goes to /Library/GPUBundles (GPUBundles/ files; the kernel writes and protects them).
                     if request['target'] == 'macos27':
                         extra += ['--prefix', 'GPUBundles']
-                        if gpu_backend == 'native':
+                        if gpu_backend in ('native', 'hackios'):
                             extra += ['--allow-no-shader-cache']
+                        if gpu_backend == 'hackios':
+                            extra += ['--hackios']
                     script('make-gpu-addon.py', '--publish', '--no-daemon', *extra, candidate,
                            env=dict(os.environ, ADRENO_PLUGIN_DIR=str(plugin)))
                     if request.get('boot_shims'):
