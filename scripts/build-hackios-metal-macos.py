@@ -310,6 +310,21 @@ def prepare_work(source, work, overlay, original_transport):
             raise SystemExit(f'NativeAdreno transport overlay is missing: {transport}')
         shutil.copyfile(transport, plugin / 'src/iokit_transport.cpp')
         print(f'overlaid {transport} -> src/iokit_transport.cpp ({sha256_file(transport)[:16]})', flush=True)
+    # HakiOS' iPadOS plugin deliberately exposes its Metal device only to
+    # backboardd and selected processes (a boot-arg metal_all=1 overrides the
+    # list).  macOS' WindowServer and desktop clients are named differently.
+    # Match the previous m2v plugin's availability and give every Metal client
+    # the device; otherwise WindowServer returns nil before even opening
+    # AGXAccelerator and Metal aborts after its 30-second discovery timeout.
+    ca = plugin / 'plugin/HakiosMetalCA.m'
+    ca_text = ca.read_text()
+    gate = 'if (strstr(args, "metal_all=1") != NULL) {'
+    if ca_text.count(gate) != 1:
+        raise SystemExit(f'HakiOS Metal device gate not found exactly once in {ca}')
+    ca.write_text(ca_text.replace(
+        gate,
+        'if (true) {  /* nabu macOS: expose the device to WindowServer and every Metal client, as m2v did */'))
+    print('patched HakiOS Metal device gate: all processes receive HakiosMetalDevice', flush=True)
     return plugin
 
 
